@@ -13,11 +13,11 @@ use crate::records::Dump;
 
 const STDOUT_PATH: &str = "-";
 
-pub(crate) fn run(args: &DumpArgs, verbose: bool) -> Result<()> {
-    let mut kc = open_keychain(args.file.as_deref(), verbose)?;
-    unlock_or_warn(&mut kc, &args.credentials)?;
+pub(crate) fn run(args: &DumpArgs) -> Result<()> {
+    let mut keychain = open_keychain(args.file.as_deref())?;
+    unlock_or_warn(&mut keychain, &args.credentials)?;
 
-    let dump = collect(&kc)?;
+    let dump = collect(&keychain)?;
     let mut data = json::to_vec_pretty(&dump).context("encode JSON")?;
     data.push(b'\n');
 
@@ -28,31 +28,31 @@ pub(crate) fn run(args: &DumpArgs, verbose: bool) -> Result<()> {
             |path| write_private_file(path, &data),
         )
         .context("write output")?;
-    print_summary(&dump, kc.is_unlocked(), output).unwrap_or_default();
+    print_summary(&dump, keychain.is_unlocked(), output).unwrap_or_default();
     Ok(())
 }
 
-fn collect(kc: &Keychain) -> Result<Dump> {
+fn collect(keychain: &Keychain) -> Result<Dump> {
     Ok(Dump {
-        generic_passwords: kc
+        generic_passwords: keychain
             .generic_passwords()
             .context("read generic passwords")?
             .into_iter()
             .map(Into::into)
             .collect(),
-        internet_passwords: kc
+        internet_passwords: keychain
             .internet_passwords()
             .context("read internet passwords")?
             .into_iter()
             .map(Into::into)
             .collect(),
-        private_keys: kc
+        private_keys: keychain
             .private_keys()
             .context("read private keys")?
             .into_iter()
             .map(Into::into)
             .collect(),
-        certificates: kc
+        certificates: keychain
             .certificates()
             .context("read certificates")?
             .into_iter()
@@ -80,9 +80,9 @@ fn write_private_file(path: &Path, data: &[u8]) -> io::Result<()> {
         .tempfile_in(dir)?;
     file.write_all(data)?;
     #[cfg(unix)]
-    if let Err(err) = chown_to_sudo_user(file.as_file()) {
+    if let Err(error) = chown_to_sudo_user(file.as_file()) {
         stderrln!(
-            "Warning: could not restore ownership of {}: {err}",
+            "Warning: could not restore ownership of {}: {error}",
             path.display()
         );
     }

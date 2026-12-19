@@ -9,15 +9,15 @@
 //! ```
 //! use keychainbreaker::Keychain;
 //!
-//! let mut kc = Keychain::open("tests/data/test.keychain-db")?;
-//! kc.unlock_with_password("keychainbreaker-test")?;
-//! let passwords = kc.generic_passwords()?;
+//! let mut keychain = Keychain::open("tests/data/test.keychain-db")?;
+//! keychain.unlock_with_password("keychainbreaker-test")?;
+//! let passwords = keychain.generic_passwords()?;
 //! assert_eq!(passwords.len(), 2);
 //! # Ok::<(), keychainbreaker::Error>(())
 //! ```
 //!
-//! [`default_keychain_path`] locates the current user's login keychain, and
-//! [`Keychain::open_bytes`] parses a keychain that is already in memory.
+//! [`Keychain::default_path`] locates the current user's login keychain, and
+//! [`Keychain::from_bytes`] parses a keychain that is already in memory.
 //!
 //! # Locked keychains
 //!
@@ -39,21 +39,28 @@
 //!
 //! A failed unlock returns [`Error::WrongKey`] and leaves the keychain as it was, so another
 //! credential can be tried.
+//!
+//! # Diagnostics
+//!
+//! The library logs through the [`log`] crate and never prints. `debug` records carry routine
+//! progress; `warn` records report records that were skipped or not decrypted. The details of a
+//! record are its key-values (`log::kv`), so a logger must print those to show them. Errors are
+//! returned, never logged.
 
 mod crypto;
 mod entropy;
 mod error;
+mod item;
 mod keychain;
-mod logger;
 mod parse;
-mod records;
 mod schema;
-mod types;
-mod unlock;
+#[cfg(test)]
+mod testing;
 
 pub use crate::entropy::decode_entropy;
 pub use crate::error::{Error, Result};
-pub use crate::keychain::{Keychain, OpenOptions, default_keychain_path};
-pub use crate::logger::Logger;
-pub use crate::types::{Certificate, GenericPassword, InternetPassword, PrivateKey};
-pub use crate::unlock::MASTER_KEY_LEN;
+pub use crate::item::{
+    Certificate, CertificateEncoding, CertificateType, GenericPassword, InternetPassword, KeyClass,
+    KeyType, PrivateKey,
+};
+pub use crate::keychain::{Keychain, MASTER_KEY_LEN};

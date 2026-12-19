@@ -20,6 +20,7 @@ keychainbreaker = { path = "../keychainbreaker", version = "0.3" }
 clap = { workspace = true }
 rpassword = { workspace = true }
 anyhow = { workspace = true }
+log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 hex = { workspace = true }

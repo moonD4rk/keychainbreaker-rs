@@ -36,7 +36,7 @@ pub(crate) struct GenericPasswordJson {
     #[serde(skip_serializing_if = "String::is_empty")]
     creator: String,
     #[serde(rename = "type", skip_serializing_if = "String::is_empty")]
-    type_: String,
+    item_type: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     print_name: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -72,7 +72,7 @@ pub(crate) struct InternetPasswordJson {
     #[serde(skip_serializing_if = "String::is_empty")]
     creator: String,
     #[serde(rename = "type", skip_serializing_if = "String::is_empty")]
-    type_: String,
+    item_type: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     print_name: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -104,7 +104,7 @@ pub(crate) struct CertificateJson {
     #[serde(flatten)]
     data: BlobText,
     #[serde(rename = "type", skip_serializing_if = "is_zero")]
-    type_: u32,
+    cert_type: u32,
     #[serde(skip_serializing_if = "is_zero")]
     encoding: u32,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -162,75 +162,75 @@ impl BlobText {
 }
 
 impl From<GenericPassword> for GenericPasswordJson {
-    fn from(p: GenericPassword) -> Self {
+    fn from(item: GenericPassword) -> Self {
         Self {
-            service: p.service,
-            account: p.account,
-            password: PasswordText::new(p.password.as_deref()),
-            description: p.description,
-            comment: p.comment,
-            creator: p.creator,
-            type_: p.type_,
-            print_name: p.print_name,
-            alias: p.alias,
-            created_at: timestamp(p.created),
-            modified_at: timestamp(p.modified),
+            service: item.service.unwrap_or_default(),
+            account: item.account.unwrap_or_default(),
+            password: PasswordText::new(item.password.as_deref()),
+            description: item.description.unwrap_or_default(),
+            comment: item.comment.unwrap_or_default(),
+            creator: item.creator.unwrap_or_default(),
+            item_type: item.item_type.unwrap_or_default(),
+            print_name: item.print_name.unwrap_or_default(),
+            alias: item.alias.unwrap_or_default(),
+            created_at: timestamp(item.created),
+            modified_at: timestamp(item.modified),
         }
     }
 }
 
 impl From<InternetPassword> for InternetPasswordJson {
-    fn from(p: InternetPassword) -> Self {
+    fn from(item: InternetPassword) -> Self {
         Self {
-            server: p.server,
-            account: p.account,
-            password: PasswordText::new(p.password.as_deref()),
-            security_domain: p.security_domain,
-            protocol: p.protocol,
-            auth_type: p.auth_type,
-            port: p.port,
-            path: p.path,
-            description: p.description,
-            comment: p.comment,
-            creator: p.creator,
-            type_: p.type_,
-            print_name: p.print_name,
-            alias: p.alias,
-            created_at: timestamp(p.created),
-            modified_at: timestamp(p.modified),
+            server: item.server.unwrap_or_default(),
+            account: item.account.unwrap_or_default(),
+            password: PasswordText::new(item.password.as_deref()),
+            security_domain: item.security_domain.unwrap_or_default(),
+            protocol: item.protocol.unwrap_or_default(),
+            auth_type: item.auth_type.unwrap_or_default(),
+            port: item.port.unwrap_or_default(),
+            path: item.path.unwrap_or_default(),
+            description: item.description.unwrap_or_default(),
+            comment: item.comment.unwrap_or_default(),
+            creator: item.creator.unwrap_or_default(),
+            item_type: item.item_type.unwrap_or_default(),
+            print_name: item.print_name.unwrap_or_default(),
+            alias: item.alias.unwrap_or_default(),
+            created_at: timestamp(item.created),
+            modified_at: timestamp(item.modified),
         }
     }
 }
 
 impl From<PrivateKey> for PrivateKeyJson {
-    fn from(k: PrivateKey) -> Self {
+    fn from(key: PrivateKey) -> Self {
         Self {
-            data: BlobText::new(k.data.as_deref().unwrap_or_default()),
-            print_name: k.print_name,
-            label_hex: hex::encode(&k.label),
-            key_class: k.key_class,
-            key_type: k.key_type,
-            key_size: k.key_size,
+            data: BlobText::new(key.data.as_deref().unwrap_or_default()),
+            print_name: key.print_name.unwrap_or_default(),
+            label_hex: hex::encode(key.label.unwrap_or_default()),
+            key_class: key.key_class.map_or(0, |class| class.0),
+            key_type: key.key_type.map_or(0, |algorithm| algorithm.0),
+            key_size: key.key_size.unwrap_or_default(),
         }
     }
 }
 
 impl From<Certificate> for CertificateJson {
-    fn from(c: Certificate) -> Self {
+    fn from(certificate: Certificate) -> Self {
         Self {
-            data: BlobText::new(&c.data),
-            type_: c.type_,
-            encoding: c.encoding,
-            print_name: c.print_name,
-            subject_hex: hex::encode(&c.subject),
-            issuer_hex: hex::encode(&c.issuer),
-            serial_hex: hex::encode(&c.serial),
+            data: BlobText::new(&certificate.data),
+            cert_type: certificate.cert_type.map_or(0, |kind| kind.0),
+            encoding: certificate.encoding.map_or(0, |encoding| encoding.0),
+            print_name: certificate.print_name.unwrap_or_default(),
+            subject_hex: hex::encode(certificate.subject.unwrap_or_default()),
+            issuer_hex: hex::encode(certificate.issuer.unwrap_or_default()),
+            serial_hex: hex::encode(certificate.serial.unwrap_or_default()),
         }
     }
 }
 
-const fn is_zero(n: &u32) -> bool {
-    *n == 0
+const fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 fn timestamp(time: Option<OffsetDateTime>) -> Option<String> {
@@ -254,6 +254,7 @@ fn text(bytes: &[u8]) -> String {
 mod tests {
     #![expect(clippy::unwrap_used, reason = "tests assert on known values")]
 
+    use keychainbreaker::CertificateType;
     use time::macros::datetime;
 
     use super::*;
@@ -275,13 +276,14 @@ mod tests {
 
     #[test]
     fn generic_password_json() {
-        let mut p = GenericPassword::default();
-        p.service = "moond4rk.com".into();
-        p.account = "admin".into();
-        p.password = Some(vec![0xFF, b'a']);
-        p.created = Some(datetime!(2026-03-27 15:51:00 UTC));
+        let mut item = GenericPassword::default();
+        item.service = Some("moond4rk.com".into());
+        item.account = Some("admin".into());
+        item.password = Some(vec![0xFF, b'a']);
+        item.comment = Some(String::new());
+        item.created = Some(datetime!(2026-03-27 15:51:00 UTC));
         assert_eq!(
-            json(&GenericPasswordJson::from(p)),
+            json(&GenericPasswordJson::from(item)),
             r#"{
   "service": "moond4rk.com",
   "account": "admin",
@@ -296,10 +298,11 @@ mod tests {
     #[test]
     fn locked_records_omit_secrets_and_missing_times() {
         let mut internet = InternetPassword::default();
-        internet.server = "moond4rk.com".into();
-        internet.port = 443;
+        internet.server = Some("moond4rk.com".into());
+        internet.port = Some(443);
         let mut key = PrivateKey::default();
-        key.print_name = "key".into();
+        key.print_name = Some("key".into());
+        key.key_size = Some(0);
         let dump = Dump {
             generic_passwords: Vec::new(),
             internet_passwords: vec![internet.into()],
@@ -328,14 +331,17 @@ mod tests {
     fn certificate_json() {
         let mut cert = Certificate::default();
         cert.data = vec![0x30, 0x82];
-        cert.print_name = "cert".into();
-        cert.subject = vec![0x01];
-        cert.serial = vec![0x02];
+        cert.cert_type = Some(CertificateType::X509_V3);
+        cert.print_name = Some("cert".into());
+        cert.subject = Some(vec![0x01]);
+        cert.issuer = Some(Vec::new());
+        cert.serial = Some(vec![0x02]);
         assert_eq!(
             json(&CertificateJson::from(cert)),
             r#"{
   "data_hex": "3082",
   "data_base64": "MII=",
+  "type": 3,
   "print_name": "cert",
   "subject_hex": "01",
   "serial_hex": "02"

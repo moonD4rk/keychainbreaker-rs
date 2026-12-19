@@ -62,21 +62,22 @@ cargo add keychainbreaker
 ```rust
 use keychainbreaker::Keychain;
 
-let path = keychainbreaker::default_keychain_path().ok_or("no home directory")?;
-let mut kc = Keychain::open(path)?; // or Keychain::open_bytes(buf); Keychain::options().logger(l) for diagnostics
-kc.unlock_with_password("macos-login-password")?;
-for p in kc.generic_passwords()? {
-    let password = p.password.as_deref().unwrap_or_default();
-    println!("{} {} {}", p.service, p.account, String::from_utf8_lossy(password));
+let path = Keychain::default_path().ok_or("no home directory")?;
+let mut keychain = Keychain::open(path)?; // or Keychain::from_bytes(bytes)
+keychain.unlock_with_password("macos-login-password")?;
+for item in keychain.generic_passwords()? {
+    let service = item.service.as_deref().unwrap_or_default();
+    let password = item.password.as_deref().unwrap_or_default();
+    println!("{service} {}", String::from_utf8_lossy(password));
 }
 ```
 
 ### Unlock
 
 ```rust
-kc.unlock_with_password(password)?;           // PBKDF2-HMAC-SHA1 of the password
-kc.unlock_with_entropy(password, &entropy)?;  // macOS 26.4+: the password plus the keychain's entropy file
-kc.unlock_with_key(&master_key)?;             // the 24-byte master key itself
+keychain.unlock_with_password(password)?;           // PBKDF2-HMAC-SHA1 of the password
+keychain.unlock_with_entropy(password, &entropy)?;  // macOS 26.4+: the password plus the keychain's entropy file
+keychain.unlock_with_key(&master_key)?;             // the 24-byte master key itself
 ```
 
 Each returns `Error::WrongKey` for a wrong credential and leaves the keychain as it was, so another one can be tried.
@@ -84,14 +85,16 @@ Each returns `Error::WrongKey` for a wrong credential and leaves the keychain as
 ### Read
 
 ```rust
-let generic = kc.generic_passwords()?;   // application passwords
-let internet = kc.internet_passwords()?; // website, server and file share passwords
-let keys = kc.private_keys()?;           // PKCS#8 private keys
-let certs = kc.certificates()?;          // DER-encoded X.509 certificates
-let hash = kc.password_hash()?;          // needs no unlock
+let generic = keychain.generic_passwords()?;   // application passwords
+let internet = keychain.internet_passwords()?; // website, server and file share passwords
+let keys = keychain.private_keys()?;           // PKCS#8 private keys
+let certs = keychain.certificates()?;          // DER-encoded X.509 certificates
+let hash = keychain.password_hash()?;          // needs no unlock
 ```
 
-Records carry their metadata even while the keychain is locked; passwords and private key data stay `None` until an unlock succeeds. A `Keychain` is `Send` and `Sync`. The record types are documented on [docs.rs](https://docs.rs/keychainbreaker).
+Records carry their metadata even while the keychain is locked; passwords and private key data stay `None` until an unlock succeeds. An attribute a record does not have is `None` too, and `Debug` output never shows a secret. A `Keychain` is `Send` and `Sync`. The record types are documented on [docs.rs](https://docs.rs/keychainbreaker).
+
+Diagnostics go through the [`log`](https://docs.rs/log) crate: `debug` for progress, `warn` for records that were skipped or not decrypted, with the details as key-values.
 
 ## macOS 26.4 and Later
 
@@ -106,9 +109,9 @@ keychainbreaker dump --entropy entropy.plist       # ...and run unprivileged
 ```
 
 ```rust
-let data = std::fs::read(kc.entropy_path())?; // /var/db/SystemKeys/<SALT>; needs root and SIP off
+let data = std::fs::read(keychain.entropy_path())?; // /var/db/SystemKeys/<SALT>; needs root and SIP off
 let entropy = keychainbreaker::decode_entropy(&data)?;
-kc.unlock_with_entropy(password, &entropy)?;
+keychain.unlock_with_entropy(password, &entropy)?;
 ```
 
 A master key captured from `securityd` ([lldb steps](https://github.com/moonD4rk/keychainbreaker/issues/18#issuecomment-4940156777)) also works, through `--key` or `unlock_with_key`, without the password or the entropy file. The keychain's blob version, `0x200`, is unrelated: it marks partition support and dates to OS X 10.11.4.

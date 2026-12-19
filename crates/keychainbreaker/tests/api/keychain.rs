@@ -1,61 +1,73 @@
 use std::path::Path;
-use std::sync::Arc;
 use std::{io, thread};
 
-use keychainbreaker::{Error, Keychain, default_keychain_path};
+use keychainbreaker::{Error, Keychain};
 
-use crate::{FIXTURE_PATH, PASSWORD, Recorder, fixture, master_key, open};
+use crate::testing::take_logs;
+use crate::{PASSWORD, fixture, master_key, open};
 
 #[test]
 fn opens_locked() {
-    let kc = open();
-    assert!(!kc.is_unlocked());
+    assert!(!open().is_unlocked());
 }
 
 #[test]
 fn open_reports_a_missing_file() {
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("missing.keychain-db");
-    let err = Keychain::open(&path).unwrap_err();
+    let error = Keychain::open(&path).unwrap_err();
     assert!(
-        matches!(&err, Error::Io { path: p, source } if p == &path && source.kind() == io::ErrorKind::NotFound),
-        "{err:?}"
+        matches!(&error, Error::Io { path: failed, source } if failed == &path && source.kind() == io::ErrorKind::NotFound),
+        "{error:?}"
     );
     assert_eq!(
-        err.to_string(),
+        error.to_string(),
         format!("failed to read {}", path.display())
     );
 }
 
 #[test]
-fn open_bytes_rejects_empty_input() {
-    for buf in [Vec::new(), b"kych".to_vec()] {
-        let err = Keychain::open_bytes(buf).unwrap_err();
-        assert!(matches!(err, Error::ParseFailed(_)), "{err:?}");
+fn from_bytes_rejects_empty_input() {
+    for bytes in [Vec::new(), b"kych".to_vec()] {
+        let error = Keychain::from_bytes(bytes).unwrap_err();
+        assert!(matches!(error, Error::ParseFailed(_)), "{error:?}");
     }
 }
 
 #[test]
-fn open_bytes_copies_a_slice() {
-    let mut buf = fixture();
-    let kc = Keychain::open_bytes(buf.as_slice()).unwrap();
-    buf.fill(0);
-    assert_eq!(kc.generic_passwords().unwrap().len(), 2);
+fn from_bytes_copies_a_slice() {
+    let mut bytes = fixture();
+    let keychain = Keychain::from_bytes(bytes.as_slice()).unwrap();
+    bytes.fill(0);
+    assert_eq!(keychain.generic_passwords().unwrap().len(), 2);
 }
 
 #[test]
-fn open_rejects_an_invalid_signature() {
-    let err = Keychain::open_bytes(vec![0; 64]).unwrap_err();
-    assert!(matches!(err, Error::InvalidSignature), "{err:?}");
+fn try_from_parses_as_from_bytes_does() {
+    let bytes = fixture();
+    let borrowed = Keychain::try_from(bytes.as_slice()).unwrap();
+    let owned = Keychain::try_from(bytes).unwrap();
+    assert_eq!(
+        borrowed.password_hash().unwrap(),
+        owned.password_hash().unwrap()
+    );
+    let error = Keychain::try_from(vec![0; 64]).unwrap_err();
+    assert!(matches!(error, Error::InvalidSignature), "{error:?}");
+}
+
+#[test]
+fn from_bytes_rejects_an_invalid_signature() {
+    let error = Keychain::from_bytes(vec![0; 64]).unwrap_err();
+    assert!(matches!(error, Error::InvalidSignature), "{error:?}");
 }
 
 // A table count far beyond the file once sized an allocation before any bounds check.
 #[test]
-fn open_rejects_an_oversized_table_directory() {
+fn from_bytes_rejects_an_oversized_table_directory() {
     for count in [0x00FF_FFFF_u32, u32::MAX] {
-        let mut buf = fixture();
-        buf[24..28].copy_from_slice(&count.to_be_bytes());
-        let err = Keychain::open_bytes(buf).unwrap_err();
-        assert!(matches!(err, Error::ParseFailed(_)), "{err:?}");
+        let mut bytes = fixture();
+        bytes[24..28].copy_from_slice(&count.to_be_bytes());
+        let error = Keychain::from_bytes(bytes).unwrap_err();
+        assert!(matches!(error, Error::ParseFailed(_)), "{error:?}");
     }
 }
 
@@ -68,8 +80,8 @@ fn password_hash() {
 }
 
 #[test]
-fn default_keychain_path_is_under_home() {
-    let path = default_keychain_path();
+fn default_path_is_under_home() {
+    let path = Keychain::default_path();
     match std::env::home_dir().filter(|home| !home.as_os_str().is_empty()) {
         Some(home) => assert_eq!(
             path,
@@ -85,15 +97,12 @@ fn default_keychain_path_is_under_home() {
 
 // The same events, fields and order as the Go reference logs.
 #[test]
-fn logger_receives_the_reference_events() {
-    let logger = Arc::new(Recorder::default());
-    let mut kc = Keychain::options()
-        .logger(Arc::clone(&logger))
-        .open(FIXTURE_PATH)
-        .unwrap();
-    kc.unlock_with_password(PASSWORD).unwrap();
+fn logs_the_reference_events() {
+    drop(take_logs());
+    let mut keychain = open();
+    keychain.unlock_with_password(PASSWORD).unwrap();
     assert_eq!(
-        logger.lines(),
+        take_logs(),
         [
             "DEBUG table name=SchemaInfo id=0x00000000 records=12",
             "DEBUG table name=SchemaIndexes id=0x00000001 records=90",
@@ -122,14 +131,14 @@ fn keychain_is_shared_across_threads() {
     let key = master_key();
     let mut shared = open();
     shared.unlock_with_key(&key).unwrap();
-    thread::scope(|s| {
+    thread::scope(|scope| {
         for _ in 0..8 {
-            let _own = s.spawn(|| {
-                let mut kc = open();
-                kc.unlock_with_key(&key).unwrap();
-                assert_eq!(kc.internet_passwords().unwrap().len(), 2);
+            let _own = scope.spawn(|| {
+                let mut keychain = open();
+                keychain.unlock_with_key(&key).unwrap();
+                assert_eq!(keychain.internet_passwords().unwrap().len(), 2);
             });
-            let _shared = s.spawn(|| {
+            let _shared = scope.spawn(|| {
                 assert_eq!(shared.generic_passwords().unwrap().len(), 2);
                 assert_eq!(shared.private_keys().unwrap().len(), 1);
             });

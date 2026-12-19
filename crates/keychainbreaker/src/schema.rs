@@ -8,10 +8,7 @@ use time::macros::format_description;
 use time::{OffsetDateTime, PrimitiveDateTime};
 
 use crate::error::Reason;
-use crate::parse::{
-    Record, TABLE_SCHEMA_ATTRIBUTES, TABLE_SCHEMA_INFO, TIME_DATE_LEN, Table, UINT32_LEN, read_u32,
-    span,
-};
+use crate::parse::{Record, TIME_DATE_LEN, Table, TableId, U32_LEN, read_u32, span};
 
 /// Attribute names. Most are four-character codes; `PrintName`, `Alias` and the key attributes
 /// are names.
@@ -103,15 +100,15 @@ impl TableSchema {
         let index = attrs
             .iter()
             .enumerate()
-            .map(|(i, a)| (a.name.clone(), i))
+            .map(|(position, attr)| (attr.name.clone(), position))
             .collect();
         Self { attrs, index }
     }
 
     /// The format of the named attribute and its position in the record.
     fn get(&self, name: &str) -> Option<(Format, usize)> {
-        let i = *self.index.get(name)?;
-        Some((self.attrs.get(i)?.format, i))
+        let position = *self.index.get(name)?;
+        Some((self.attrs.get(position)?.format, position))
     }
 }
 
@@ -131,98 +128,101 @@ fn schema_attributes_schema() -> TableSchema {
     )
 }
 
-/// Reads the SchemaAttributes table and gives every table the schema of its records.
-pub(crate) fn attach_schemas(buf: &[u8], tables: &mut HashMap<u32, Table>) -> Result<(), Reason> {
-    let attrs_table = tables.get_mut(&TABLE_SCHEMA_ATTRIBUTES).ok_or_else(|| {
-        format!("SchemaAttributes table (0x{TABLE_SCHEMA_ATTRIBUTES:08X}) not found")
+/// Reads the SchemaAttributes table, which holds the schema of every other table.
+pub(crate) fn discover(
+    buf: &[u8],
+    tables: &HashMap<TableId, Table>,
+) -> Result<HashMap<TableId, TableSchema>, Reason> {
+    let attributes = tables.get(&TableId::SCHEMA_ATTRIBUTES).ok_or_else(|| {
+        format!(
+            "SchemaAttributes table (0x{:08X}) not found",
+            TableId::SCHEMA_ATTRIBUTES.0
+        )
     })?;
-    attrs_table.schema = Some(schema_attributes_schema());
-    let mut discovered: HashMap<u32, Vec<AttrDef>> = HashMap::new();
-    for rec in attrs_table.records(buf)?.flatten() {
-        let relation = rec.uint32_attr(attr::RELATION_ID);
-        if relation == TABLE_SCHEMA_INFO {
+    let bootstrap = schema_attributes_schema();
+    let mut discovered: HashMap<TableId, Vec<AttrDef>> = HashMap::new();
+    for record in attributes.records(buf, &bootstrap).flatten() {
+        let relation = TableId(record.u32_attr(attr::RELATION_ID).unwrap_or_default());
+        if relation == TableId::SCHEMA_INFO {
             continue;
         }
+        let format = record.u32_attr(attr::ATTRIBUTE_FORMAT).unwrap_or_default();
         discovered.entry(relation).or_default().push(AttrDef {
-            name: attr_name(&rec),
-            format: rec.uint32_attr(attr::ATTRIBUTE_FORMAT).into(),
+            name: attr_name(&record),
+            format: format.into(),
         });
     }
-
-    for (id, attrs) in discovered {
-        if let Some(table) = tables.get_mut(&id) {
-            table.schema = Some(TableSchema::new(attrs));
-        }
-    }
-    Ok(())
+    Ok(discovered
+        .into_iter()
+        .map(|(id, attrs)| (id, TableSchema::new(attrs)))
+        .collect())
 }
 
 /// Prefers the four-character code in `AttributeID` and falls back to the `AttributeName` string.
-fn attr_name(rec: &Record<'_>) -> String {
-    let id = rec.uint32_attr(attr::ATTRIBUTE_ID);
+fn attr_name(record: &Record<'_>) -> String {
+    let id = record.u32_attr(attr::ATTRIBUTE_ID).unwrap_or_default();
     let code = id.to_be_bytes();
-    if code.iter().all(|b| matches!(b, 0x20..=0x7E)) {
+    if code.iter().all(|byte| matches!(byte, 0x20..=0x7E)) {
         return code.into_iter().map(char::from).collect();
     }
-    match rec.text_attr(attr::ATTRIBUTE_NAME) {
-        name if name.is_empty() => format!("attr_0x{id:08x}"),
-        name => name,
-    }
+    record
+        .text_attr(attr::ATTRIBUTE_NAME)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| format!("attr_0x{id:08x}"))
 }
 
 /// A `TimeDate` value, stored as `YYYYMMDDhhmmssZ` and padded with NUL bytes.
 const TIME_FORMAT: &[BorrowedFormatItem<'_>] =
     format_description!("[year][month][day][hour][minute][second]Z");
 
+/// Attribute values by name. An attribute is `None` when the record does not have it, when it
+/// has another format, or when its value lies outside the record.
 impl Record<'_> {
     /// The format of the named attribute and the offset of its value in the record.
     fn attr(&self, name: &str) -> Option<(Format, usize)> {
-        let (format, i) = self.schema.get(name)?;
-        let pos = (*self.attr_offsets.get(i)? as usize).checked_sub(1)?;
-        Some((format, pos))
+        let (format, position) = self.schema.get(name)?;
+        let offset = (*self.attr_offsets.get(position)? as usize).checked_sub(1)?;
+        Some((format, offset))
     }
 
     /// The value of a string or blob attribute, which is stored after its length.
-    fn length_prefixed(&self, pos: usize) -> &[u8] {
-        read_u32(self.buf, pos)
-            .and_then(|n| span(self.buf, pos + UINT32_LEN, n as usize))
-            .unwrap_or_default()
+    fn length_prefixed(&self, offset: usize) -> Option<&[u8]> {
+        let len = read_u32(self.buf, offset)?;
+        span(self.buf, offset.checked_add(U32_LEN)?, len as usize)
     }
 
-    /// A string or blob attribute; empty when the record has none.
-    pub(crate) fn bytes_attr(&self, name: &str) -> Vec<u8> {
-        match self.attr(name) {
-            Some((Format::String | Format::Blob, pos)) => self.length_prefixed(pos).to_vec(),
-            _ => Vec::new(),
+    /// A string or blob attribute.
+    pub(crate) fn bytes_attr(&self, name: &str) -> Option<Vec<u8>> {
+        match self.attr(name)? {
+            (Format::String | Format::Blob, offset) => {
+                self.length_prefixed(offset).map(<[u8]>::to_vec)
+            }
+            _ => None,
         }
     }
 
     /// A string or blob attribute as text, or an integer attribute as its four-character code.
-    pub(crate) fn text_attr(&self, name: &str) -> String {
-        let raw = match self.attr(name) {
-            Some((Format::String | Format::Blob, pos)) => self.length_prefixed(pos),
-            Some((Format::UInt32 | Format::SInt32, pos)) => {
-                span(self.buf, pos, UINT32_LEN).unwrap_or_default()
-            }
-            _ => &[],
+    pub(crate) fn text_attr(&self, name: &str) -> Option<String> {
+        let raw = match self.attr(name)? {
+            (Format::String | Format::Blob, offset) => self.length_prefixed(offset)?,
+            (Format::UInt32 | Format::SInt32, offset) => span(self.buf, offset, U32_LEN)?,
+            _ => return None,
         };
-        text(trim_nul(raw))
+        Some(text(trim_nul(raw)))
     }
 
-    pub(crate) fn uint32_attr(&self, name: &str) -> u32 {
-        match self.attr(name) {
-            Some((Format::UInt32 | Format::SInt32, pos)) => {
-                read_u32(self.buf, pos).unwrap_or_default()
-            }
-            _ => 0,
+    pub(crate) fn u32_attr(&self, name: &str) -> Option<u32> {
+        match self.attr(name)? {
+            (Format::UInt32 | Format::SInt32, offset) => read_u32(self.buf, offset),
+            _ => None,
         }
     }
 
     pub(crate) fn time_attr(&self, name: &str) -> Option<OffsetDateTime> {
-        let (Format::TimeDate, pos) = self.attr(name)? else {
+        let (Format::TimeDate, offset) = self.attr(name)? else {
             return None;
         };
-        let value = core::str::from_utf8(trim_nul(span(self.buf, pos, TIME_DATE_LEN)?)).ok()?;
+        let value = core::str::from_utf8(trim_nul(span(self.buf, offset, TIME_DATE_LEN)?)).ok()?;
         PrimitiveDateTime::parse(value, TIME_FORMAT)
             .ok()
             .map(PrimitiveDateTime::assume_utc)
@@ -260,54 +260,59 @@ mod tests {
     use time::macros::datetime;
 
     use super::*;
-    use crate::Keychain;
-    use crate::parse::{
-        TABLE_GENERIC_PASSWORD, TABLE_INTERNET_PASSWORD, TABLE_PRIVATE_KEY, TABLE_X509_CERTIFICATE,
-        table_name,
-    };
+    use crate::parse::FileHeader;
 
     const FIXTURE: &[u8] = include_bytes!("../tests/data/test.keychain-db");
+
+    fn fixture_schemas() -> HashMap<TableId, TableSchema> {
+        let tables = FileHeader::parse(FIXTURE)
+            .unwrap()
+            .table_offsets(FIXTURE)
+            .unwrap()
+            .into_iter()
+            .map(|offset| Table::parse(FIXTURE, offset).unwrap())
+            .map(|table| (table.id, table))
+            .collect();
+        discover(FIXTURE, &tables).unwrap()
+    }
 
     // The bootstrap schema once listed five SchemaAttributes columns instead of six, so every
     // format read as 0 and AuthType came back as its length prefix.
     #[test]
-    fn attach_schemas_reads_formats() {
-        let kc = Keychain::open_bytes(FIXTURE).unwrap();
+    fn discover_reads_formats() {
+        let schemas = fixture_schemas();
         let cases = [
-            (TABLE_GENERIC_PASSWORD, attr::SERVICE, Format::Blob),
-            (TABLE_GENERIC_PASSWORD, attr::PRINT_NAME, Format::Blob),
-            (TABLE_GENERIC_PASSWORD, attr::CREATED, Format::TimeDate),
-            (TABLE_GENERIC_PASSWORD, attr::CREATOR, Format::UInt32),
-            (TABLE_INTERNET_PASSWORD, attr::AUTH_TYPE, Format::Blob),
-            (TABLE_INTERNET_PASSWORD, attr::PROTOCOL, Format::UInt32),
-            (TABLE_INTERNET_PASSWORD, attr::PORT, Format::UInt32),
-            (TABLE_PRIVATE_KEY, attr::LABEL, Format::Blob),
-            (TABLE_PRIVATE_KEY, attr::KEY_SIZE_IN_BITS, Format::UInt32),
-            (TABLE_X509_CERTIFICATE, attr::SUBJECT, Format::Blob),
+            (TableId::GENERIC_PASSWORD, attr::SERVICE, Format::Blob),
+            (TableId::GENERIC_PASSWORD, attr::PRINT_NAME, Format::Blob),
+            (TableId::GENERIC_PASSWORD, attr::CREATED, Format::TimeDate),
+            (TableId::GENERIC_PASSWORD, attr::CREATOR, Format::UInt32),
+            (TableId::INTERNET_PASSWORD, attr::AUTH_TYPE, Format::Blob),
+            (TableId::INTERNET_PASSWORD, attr::PROTOCOL, Format::UInt32),
+            (TableId::INTERNET_PASSWORD, attr::PORT, Format::UInt32),
+            (TableId::PRIVATE_KEY, attr::LABEL, Format::Blob),
+            (TableId::PRIVATE_KEY, attr::KEY_SIZE_IN_BITS, Format::UInt32),
+            (TableId::X509_CERTIFICATE, attr::SUBJECT, Format::Blob),
         ];
         for (table, name, format) in cases {
-            let schema = kc.tables[&table].schema.as_ref().unwrap();
             assert_eq!(
-                schema.get(name).map(|(format, _)| format),
+                schemas[&table].get(name).map(|(format, _)| format),
                 Some(format),
-                "{}.{name}",
-                table_name(table)
+                "{table}.{name}"
             );
         }
-        let generic = kc.tables[&TABLE_GENERIC_PASSWORD].schema.as_ref().unwrap();
-        assert_eq!(generic.attrs.len(), 16);
+        assert_eq!(schemas[&TableId::GENERIC_PASSWORD].attrs.len(), 16);
     }
 
     /// Lays out one value per attribute the way a keychain record stores it, after a header of
     /// zeros.
     fn record_buf(values: &[Option<&[u8]>]) -> (Vec<u8>, Vec<u32>) {
-        let mut buf = vec![0_u8; (6 + values.len()) * UINT32_LEN];
+        let mut buf = vec![0_u8; (6 + values.len()) * U32_LEN];
         let offsets = values
             .iter()
             .map(|value| {
-                value.map_or(0, |v| {
+                value.map_or(0, |value| {
                     let offset = u32::try_from(buf.len()).unwrap() + 1;
-                    buf.extend_from_slice(v);
+                    buf.extend_from_slice(value);
                     offset
                 })
             })
@@ -315,9 +320,9 @@ mod tests {
         (buf, offsets)
     }
 
-    fn length_prefixed(s: &[u8]) -> Vec<u8> {
-        let mut out = u32::try_from(s.len()).unwrap().to_be_bytes().to_vec();
-        out.extend_from_slice(s);
+    fn length_prefixed(value: &[u8]) -> Vec<u8> {
+        let mut out = u32::try_from(value.len()).unwrap().to_be_bytes().to_vec();
+        out.extend_from_slice(value);
         out
     }
 
@@ -328,6 +333,7 @@ mod tests {
             AttrDef::new("string", Format::String),
             AttrDef::new("code", Format::UInt32),
             AttrDef::new("time", Format::TimeDate),
+            AttrDef::new("empty", Format::Blob),
             AttrDef::new("absent", Format::Blob),
         ]);
         let (buf, attr_offsets) = record_buf(&[
@@ -335,9 +341,10 @@ mod tests {
             Some(&length_prefixed(b"name\0\0")),
             Some(b"htps"),
             Some(b"20260327153643Z\0"),
+            Some(&length_prefixed(b"")),
             None,
         ]);
-        let rec = Record {
+        let record = Record {
             buf: &buf,
             blob: &[],
             payload: &[],
@@ -345,21 +352,23 @@ mod tests {
             schema: &schema,
         };
 
-        assert_eq!(rec.text_attr("blob"), "dflt");
-        assert_eq!(rec.bytes_attr("blob"), b"dflt");
-        assert_eq!(rec.text_attr("string"), "name");
-        assert_eq!(rec.text_attr("code"), "htps");
-        assert_eq!(rec.uint32_attr("code"), 0x6874_7073);
+        assert_eq!(record.text_attr("blob").as_deref(), Some("dflt"));
+        assert_eq!(record.bytes_attr("blob").as_deref(), Some(&b"dflt"[..]));
+        assert_eq!(record.text_attr("string").as_deref(), Some("name"));
+        assert_eq!(record.text_attr("code").as_deref(), Some("htps"));
+        assert_eq!(record.u32_attr("code"), Some(0x6874_7073));
         assert_eq!(
-            rec.time_attr("time"),
+            record.time_attr("time"),
             Some(datetime!(2026-03-27 15:36:43 UTC))
         );
 
-        assert_eq!(rec.uint32_attr("blob"), 0, "a blob is not an integer");
-        assert_eq!(rec.bytes_attr("code"), b"", "an integer is not a blob");
-        assert_eq!(rec.time_attr("blob"), None, "a blob is not a time");
-        assert_eq!(rec.text_attr("absent"), "");
-        assert_eq!(rec.text_attr("unknown"), "");
+        assert_eq!(record.u32_attr("blob"), None, "a blob is not an integer");
+        assert_eq!(record.bytes_attr("code"), None, "an integer is not a blob");
+        assert_eq!(record.time_attr("blob"), None, "a blob is not a time");
+        assert_eq!(record.text_attr("empty").as_deref(), Some(""));
+        assert_eq!(record.bytes_attr("empty").as_deref(), Some(&b""[..]));
+        assert_eq!(record.text_attr("absent"), None);
+        assert_eq!(record.text_attr("unknown"), None);
     }
 
     #[test]
@@ -367,19 +376,19 @@ mod tests {
         let schema = TableSchema::new(vec![AttrDef::new("blob", Format::Blob)]);
         let (buf, mut attr_offsets) = record_buf(&[Some(&[0xFF, 0xFF, 0xFF, 0xFF, b'x'])]);
         let len = u32::try_from(buf.len()).unwrap();
-        let mut rec = Record {
+        let mut record = Record {
             buf: &buf,
             blob: &[],
             payload: &[],
             attr_offsets: attr_offsets.clone(),
             schema: &schema,
         };
-        assert_eq!(rec.text_attr("blob"), "");
-        assert_eq!(rec.bytes_attr("blob"), b"");
+        assert_eq!(record.text_attr("blob"), None);
+        assert_eq!(record.bytes_attr("blob"), None);
 
         attr_offsets[0] = len + 10;
-        rec.attr_offsets = attr_offsets;
-        assert_eq!(rec.text_attr("blob"), "");
+        record.attr_offsets = attr_offsets;
+        assert_eq!(record.text_attr("blob"), None);
     }
 
     #[test]

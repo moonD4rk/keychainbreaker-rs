@@ -1,15 +1,36 @@
 //! Unlocking: the master key, the database key and the per-record keys.
 
+use std::collections::HashMap;
+
+use zeroize::{Zeroize as _, Zeroizing};
+
+use super::Keychain;
 use crate::crypto::{
     IV_LEN, KEY_LEN, Key, decrypt_cbc, derive_master_key, mix_entropy, unwrap_key,
 };
 use crate::error::{Error, Reason, Result};
-use crate::keychain::Keychain;
-use crate::parse::{Record, SSGP_LABEL_LEN, TABLE_SYMMETRIC_KEY, parse_key_blob_header};
-use crate::records::{RecordKeys, Secrets};
+use crate::parse::{KeyBlobHeader, Record, SSGP_LABEL_LEN, TableId};
 
 /// The length of a keychain master key, a three-key 3DES key.
 pub const MASTER_KEY_LEN: usize = KEY_LEN;
+
+/// Record keys by the SSGP label (`ssgp` and 16 bytes) of the records they decrypt.
+pub(super) type RecordKeys = HashMap<[u8; SSGP_LABEL_LEN], Key>;
+
+/// The keys a successful unlock recovered, wiped when dropped.
+pub(super) struct Secrets {
+    pub(super) db_key: Key,
+    pub(super) record_keys: RecordKeys,
+}
+
+impl Drop for Secrets {
+    fn drop(&mut self) {
+        self.db_key.zeroize();
+        for key in self.record_keys.values_mut() {
+            key.zeroize();
+        }
+    }
+}
 
 impl Keychain {
     /// Unlocks the keychain with its password, from which PBKDF2-HMAC-SHA1 derives the master
@@ -45,10 +66,10 @@ impl Keychain {
         entropy: &[u8],
     ) -> Result<()> {
         if entropy.is_empty() {
-            return Err(Error::InvalidEntropy("entropy is empty".into()));
+            return Err(Error::invalid_entropy("entropy is empty"));
         }
         let passphrase = mix_entropy(entropy, password.as_ref())?;
-        let master_key = derive_master_key(&passphrase, &self.db_blob.salt);
+        let master_key = derive_master_key(passphrase.as_slice(), &self.db_blob.salt);
         self.unlock(&master_key)
     }
 
@@ -58,12 +79,12 @@ impl Keychain {
     /// ```
     /// use keychainbreaker::Keychain;
     ///
-    /// let mut kc = Keychain::open("tests/data/test.keychain-db")?;
+    /// let mut keychain = Keychain::open("tests/data/test.keychain-db")?;
     /// let mut key = [0; keychainbreaker::MASTER_KEY_LEN];
     /// hex::decode_to_slice("4557eb716bbf20200945109cf3b884af9aca72e890e47c07", &mut key)
     ///     .expect("valid hex");
-    /// kc.unlock_with_key(&key)?;
-    /// assert!(kc.is_unlocked());
+    /// keychain.unlock_with_key(&key)?;
+    /// assert!(keychain.is_unlocked());
     /// # Ok::<(), keychainbreaker::Error>(())
     /// ```
     ///
@@ -82,14 +103,14 @@ impl Keychain {
 
     fn unlock(&mut self, master_key: &Key) -> Result<()> {
         let encrypted = self.encrypted_db_key()?;
-        let plain =
-            decrypt_cbc(master_key, &self.db_blob.iv, encrypted).map_err(|_| Error::WrongKey)?;
-        let db_key: Key = *plain.first_chunk().ok_or(Error::WrongKey)?;
+        let plain = decrypt_cbc(master_key, &self.db_blob.iv, encrypted)
+            .map(Zeroizing::new)
+            .map_err(|_| Error::WrongKey)?;
+        let db_key: Zeroizing<Key> = Zeroizing::new(*plain.first_chunk().ok_or(Error::WrongKey)?);
         let record_keys = self.recover_record_keys(&db_key)?;
-        self.logger
-            .debug("unlocked", &[("record_keys", &record_keys.len())]);
+        log::debug!(record_keys = record_keys.len(); "unlocked");
         self.secrets = Some(Secrets {
-            db_key,
+            db_key: *db_key,
             record_keys,
         });
         Ok(())
@@ -99,22 +120,19 @@ impl Keychain {
     /// serve.
     fn recover_record_keys(&self, db_key: &Key) -> Result<RecordKeys> {
         let records = self
-            .tables
-            .get(&TABLE_SYMMETRIC_KEY)
-            .and_then(|table| table.records(&self.buf).ok())
+            .table_records(TableId::SYMMETRIC_KEY)
+            .ok()
+            .flatten()
             .ok_or_else(|| Reason::from("no SymmetricKey table"))?;
         let total = records.len();
         let keys: RecordKeys = records
-            .filter_map(|rec| {
-                let wrapped = parse_wrapped_key(&rec.ok()?).ok()?;
+            .filter_map(|record| {
+                let wrapped = WrappedKey::parse(&record.ok()?).ok()?;
                 let key = unwrap_key(wrapped.ciphertext, &wrapped.iv, db_key).ok()?;
                 Some((*wrapped.label, key))
             })
             .collect();
-        self.logger.debug(
-            "recovered record keys",
-            &[("keys", &keys.len()), ("records", &total)],
-        );
+        log::debug!(keys = keys.len(), records = total; "recovered record keys");
         if keys.is_empty() {
             return Err(Error::WrongKey);
         }
@@ -130,14 +148,16 @@ struct WrappedKey<'a> {
     iv: [u8; IV_LEN],
 }
 
-fn parse_wrapped_key<'a>(rec: &Record<'a>) -> Result<WrappedKey<'a>, Reason> {
-    let header = parse_key_blob_header(rec.payload)?;
-    let label = header
-        .ssgp_label(rec.payload)
-        .ok_or("key is not filed under an SSGP label")?;
-    Ok(WrappedKey {
-        label,
-        ciphertext: header.ciphertext(rec.payload)?,
-        iv: header.iv,
-    })
+impl<'a> WrappedKey<'a> {
+    fn parse(record: &Record<'a>) -> Result<Self, Reason> {
+        let header = KeyBlobHeader::parse(record.payload)?;
+        let label = header
+            .ssgp_label(record.payload)
+            .ok_or("key is not filed under an SSGP label")?;
+        Ok(Self {
+            label,
+            ciphertext: header.ciphertext(record.payload)?,
+            iv: header.iv,
+        })
+    }
 }

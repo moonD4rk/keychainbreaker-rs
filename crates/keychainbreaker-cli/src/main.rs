@@ -34,15 +34,18 @@ use crate::cli::{Cli, Command};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if cli.verbose {
+        logger::enable();
+    }
     let result = match &cli.command {
-        Command::Dump(args) => dump::run(args, cli.verbose),
-        Command::Hash(args) => hash::run(args, cli.verbose),
+        Command::Dump(args) => dump::run(args),
+        Command::Hash(args) => hash::run(args),
         Command::Version => version::run(),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            stderrln!("Error: {err:#}");
+        Err(error) => {
+            stderrln!("Error: {error:#}");
             ExitCode::FAILURE
         }
     }

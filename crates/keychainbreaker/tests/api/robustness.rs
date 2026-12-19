@@ -4,21 +4,21 @@ use crate::{fixture, master_key};
 
 /// Parses, unlocks and reads a keychain, which must never panic whatever the input.
 fn exercise(data: &[u8], key: &[u8; MASTER_KEY_LEN]) {
-    let Ok(mut kc) = Keychain::open_bytes(data) else {
+    let Ok(mut keychain) = Keychain::from_bytes(data) else {
         return;
     };
-    let _hash = kc.password_hash();
-    read_all(&kc);
-    if kc.unlock_with_key(key).is_ok() {
-        read_all(&kc);
+    let _hash = keychain.password_hash();
+    read_all(&keychain);
+    if keychain.unlock_with_key(key).is_ok() {
+        read_all(&keychain);
     }
 }
 
-fn read_all(kc: &Keychain) {
-    let _generic = kc.generic_passwords();
-    let _internet = kc.internet_passwords();
-    let _keys = kc.private_keys();
-    let _certs = kc.certificates();
+fn read_all(keychain: &Keychain) {
+    let _generic = keychain.generic_passwords();
+    let _internet = keychain.internet_passwords();
+    let _keys = keychain.private_keys();
+    let _certs = keychain.certificates();
 }
 
 /// xorshift64, so that a failing mutation reproduces.
@@ -32,8 +32,8 @@ impl Rng {
         self.0
     }
 
-    fn below(&mut self, n: usize) -> usize {
-        usize::try_from(self.next() % u64::try_from(n).unwrap()).unwrap()
+    fn below(&mut self, bound: usize) -> usize {
+        usize::try_from(self.next() % u64::try_from(bound).unwrap()).unwrap()
     }
 }
 
@@ -47,7 +47,9 @@ fn mutated_keychains_never_panic() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let edges = [0, 1, 0x7FFF_FFFF, u32::MAX, len];
 
-    let header_words = (0..512).step_by(4).flat_map(|pos| edges.map(|v| (pos, v)));
+    let header_words = (0..512)
+        .step_by(4)
+        .flat_map(|pos| edges.map(|value| (pos, value)));
     let sampled_words = (0..1000).map(|_| {
         let pos = rng.below(original.len() / 4) * 4;
         let value = match rng.below(3) {

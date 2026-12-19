@@ -32,6 +32,10 @@ time = "0.3"
 # Error derive
 thiserror = "2"
 
+# Diagnostics and secret hygiene
+log = { version = "0.4", features = ["kv"] }
+zeroize = "1"
+
 # CLI-only
 clap = { version = "4", features = ["derive", "wrap_help"] }
 rpassword = "7.5.5"

@@ -23,6 +23,8 @@ hex = { workspace = true }
 base64 = { workspace = true }
 roxmltree = { workspace = true }
 thiserror = { workspace = true }
+log = { workspace = true }
+zeroize = { workspace = true }
 time = { workspace = true, features = ["macros", "parsing"] }
 
 [dev-dependencies]

@@ -7,6 +7,8 @@ use std::path::PathBuf;
 /// [`core::result::Result`] with this crate's [`enum@Error`] as the default error type.
 pub type Result<T, E = Error> = core::result::Result<T, E>;
 
+type Source = Box<dyn std::error::Error + Send + Sync>;
+
 /// An error from opening, unlocking or reading a keychain.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -24,8 +26,14 @@ pub enum Error {
     WrongKey,
 
     /// The entropy, or the property list holding it, is unusable.
-    #[error("{0}")]
-    InvalidEntropy(String),
+    #[error("{reason}")]
+    InvalidEntropy {
+        /// What is wrong with it.
+        reason: &'static str,
+        /// The decoding error behind it, when there is one.
+        #[source]
+        source: Option<Source>,
+    },
 
     /// The keychain file could not be read.
     #[error("failed to read {}", .path.display())]
@@ -38,8 +46,24 @@ pub enum Error {
     },
 }
 
+impl Error {
+    pub(crate) const fn invalid_entropy(reason: &'static str) -> Self {
+        Self::InvalidEntropy {
+            reason,
+            source: None,
+        }
+    }
+
+    pub(crate) fn invalid_entropy_from(reason: &'static str, source: impl Into<Source>) -> Self {
+        Self::InvalidEntropy {
+            reason,
+            source: Some(source.into()),
+        }
+    }
+}
+
 /// Why an internal step failed, worded as in the Go reference. It becomes
-/// [`Error::ParseFailed`] or the `error` field of a diagnostic.
+/// [`Error::ParseFailed`] or the `error` field of a log record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Reason(Cow<'static, str>);
 

@@ -10,12 +10,11 @@
 mod keychain;
 mod records;
 mod robustness;
+#[path = "../../src/testing.rs"]
+mod testing;
 mod unlock;
 
-use std::fmt::{self, Write as _};
-use std::sync::Mutex;
-
-use keychainbreaker::{Keychain, Logger, MASTER_KEY_LEN};
+use keychainbreaker::{Keychain, MASTER_KEY_LEN};
 
 const FIXTURE_PATH: &str = "tests/data/test.keychain-db";
 const PASSWORD: &str = "keychainbreaker-test";
@@ -39,35 +38,7 @@ fn open() -> Keychain {
 }
 
 fn unlocked() -> Keychain {
-    let mut kc = open();
-    kc.unlock_with_password(PASSWORD).unwrap();
-    kc
-}
-
-/// Records every event as `LEVEL msg key=value ...`.
-#[derive(Debug, Default)]
-struct Recorder(Mutex<Vec<String>>);
-
-impl Recorder {
-    fn record(&self, level: &str, msg: &str, fields: &[(&str, &dyn fmt::Display)]) {
-        let mut line = format!("{level} {msg}");
-        for (key, value) in fields {
-            let _ = write!(line, " {key}={value}");
-        }
-        self.0.lock().unwrap().push(line);
-    }
-
-    fn lines(&self) -> Vec<String> {
-        self.0.lock().unwrap().clone()
-    }
-}
-
-impl Logger for Recorder {
-    fn debug(&self, msg: &str, fields: &[(&str, &dyn fmt::Display)]) {
-        self.record("DEBUG", msg, fields);
-    }
-
-    fn warn(&self, msg: &str, fields: &[(&str, &dyn fmt::Display)]) {
-        self.record("WARN", msg, fields);
-    }
+    let mut keychain = open();
+    keychain.unlock_with_password(PASSWORD).unwrap();
+    keychain
 }

@@ -10,38 +10,38 @@ fn unlock_with_password_or_key() {
     let mut by_key = open();
     by_key.unlock_with_key(&key).unwrap();
 
-    for kc in [by_password, by_key] {
-        assert!(kc.is_unlocked());
-        for p in kc.generic_passwords().unwrap() {
-            assert_eq!(p.password.as_deref(), Some(SECRET), "{}", p.service);
+    for keychain in [by_password, by_key] {
+        assert!(keychain.is_unlocked());
+        for item in keychain.generic_passwords().unwrap() {
+            assert_eq!(item.password.as_deref(), Some(SECRET), "{:?}", item.service);
         }
     }
 }
 
 #[test]
 fn unlock_rejects_wrong_credentials() {
-    let mut kc = open();
-    let err = kc.unlock_with_password("wrong-password").unwrap_err();
-    assert!(matches!(err, Error::WrongKey), "{err:?}");
-    let err = kc.unlock_with_key(&[0; MASTER_KEY_LEN]).unwrap_err();
-    assert!(matches!(err, Error::WrongKey), "{err:?}");
-    assert!(!kc.is_unlocked());
+    let mut keychain = open();
+    let error = keychain.unlock_with_password("wrong-password").unwrap_err();
+    assert!(matches!(error, Error::WrongKey), "{error:?}");
+    let error = keychain.unlock_with_key(&[0; MASTER_KEY_LEN]).unwrap_err();
+    assert!(matches!(error, Error::WrongKey), "{error:?}");
+    assert!(!keychain.is_unlocked());
 }
 
 #[test]
 fn unlock_can_be_retried() {
-    let mut kc = open();
-    assert!(kc.unlock_with_password("wrong-password").is_err());
-    kc.unlock_with_password(PASSWORD).unwrap();
-    assert!(kc.is_unlocked());
+    let mut keychain = open();
+    assert!(keychain.unlock_with_password("wrong-password").is_err());
+    keychain.unlock_with_password(PASSWORD).unwrap();
+    assert!(keychain.is_unlocked());
 }
 
 #[test]
 fn failed_unlock_keeps_an_earlier_unlock() {
-    let mut kc = unlocked();
-    assert!(kc.unlock_with_password("wrong-password").is_err());
-    assert!(kc.is_unlocked());
-    let passwords = kc.generic_passwords().unwrap();
+    let mut keychain = unlocked();
+    assert!(keychain.unlock_with_password("wrong-password").is_err());
+    assert!(keychain.is_unlocked());
+    let passwords = keychain.generic_passwords().unwrap();
     assert_eq!(passwords[0].password.as_deref(), Some(SECRET));
 }
 
@@ -49,16 +49,18 @@ fn failed_unlock_keeps_an_earlier_unlock() {
 // distinct. The fixture is such a keychain.
 #[test]
 fn unlock_with_entropy_rejects_a_plain_keychain() {
-    let mut kc = open();
-    let err = kc.unlock_with_entropy(PASSWORD, &[0; 32]).unwrap_err();
-    assert!(matches!(err, Error::WrongKey), "{err:?}");
-    assert!(!kc.is_unlocked());
+    let mut keychain = open();
+    let error = keychain
+        .unlock_with_entropy(PASSWORD, &[0; 32])
+        .unwrap_err();
+    assert!(matches!(error, Error::WrongKey), "{error:?}");
+    assert!(!keychain.is_unlocked());
 }
 
 #[test]
 fn unlock_with_entropy_rejects_empty_entropy() {
-    let err = open().unlock_with_entropy(PASSWORD, &[]).unwrap_err();
-    assert!(matches!(err, Error::InvalidEntropy(_)), "{err:?}");
+    let error = open().unlock_with_entropy(PASSWORD, &[]).unwrap_err();
+    assert!(matches!(error, Error::InvalidEntropy { .. }), "{error:?}");
 }
 
 #[test]
@@ -75,6 +77,6 @@ fn decoded_entropy_unlocks_through_the_entropy_path() {
         b"<plist version=\"1.0\"><data>AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=</data></plist>";
     let entropy = decode_entropy(plist).unwrap();
     assert_eq!(entropy.len(), 32);
-    let err = open().unlock_with_entropy(PASSWORD, &entropy).unwrap_err();
-    assert!(matches!(err, Error::WrongKey), "{err:?}");
+    let error = open().unlock_with_entropy(PASSWORD, &entropy).unwrap_err();
+    assert!(matches!(error, Error::WrongKey), "{error:?}");
 }

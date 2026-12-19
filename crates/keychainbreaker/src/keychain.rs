@@ -1,31 +1,33 @@
 //! The [`Keychain`] type, and opening and parsing a keychain file.
 
+mod records;
+mod unlock;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+pub use self::unlock::MASTER_KEY_LEN;
+use self::unlock::Secrets;
+use crate::entropy;
 use crate::error::{Error, Reason, Result};
-use crate::logger::{Logger, NopLogger};
-use crate::parse::{
-    DbBlob, FileHeader, METADATA_DB_BLOB_OFFSET, TABLE_METADATA, Table, parse_db_blob,
-    parse_file_header, parse_table, parse_table_directory, table_name,
-};
-use crate::records::Secrets;
-use crate::schema::attach_schemas;
+use crate::parse::{DbBlob, FileHeader, METADATA_DB_BLOB_OFFSET, Record, Table, TableId};
+use crate::schema::{self, TableSchema};
 
 /// A parsed keychain.
 ///
 /// It starts locked: record metadata, certificates and [`Keychain::password_hash`] are available
 /// at once, passwords and private keys after [`Keychain::unlock_with_password`],
 /// [`Keychain::unlock_with_entropy`] or [`Keychain::unlock_with_key`]. A `Keychain` is `Send` and
-/// `Sync`, so threads can read records from a shared reference.
+/// `Sync`, so threads can read records from a shared reference. The keys an unlock recovers are
+/// wiped from memory when the keychain is dropped.
 pub struct Keychain {
-    pub(crate) buf: Vec<u8>,
-    pub(crate) tables: HashMap<u32, Table>,
-    pub(crate) db_blob: DbBlob,
+    buf: Vec<u8>,
+    tables: HashMap<TableId, Table>,
+    schemas: HashMap<TableId, TableSchema>,
+    db_blob: DbBlob,
     db_blob_offset: usize,
-    pub(crate) logger: Box<dyn Logger>,
-    pub(crate) secrets: Option<Secrets>,
+    secrets: Option<Secrets>,
 }
 
 impl fmt::Debug for Keychain {
@@ -38,196 +40,136 @@ impl fmt::Debug for Keychain {
     }
 }
 
-/// Options for opening a keychain, from [`Keychain::options`].
-///
-/// ```
-/// use std::fmt::Display;
-///
-/// use keychainbreaker::{Keychain, Logger};
-///
-/// struct Stderr;
-///
-/// impl Logger for Stderr {
-///     fn debug(&self, msg: &str, fields: &[(&str, &dyn Display)]) {
-///         eprintln!("DEBUG {msg} {}", fields.len());
-///     }
-///
-///     fn warn(&self, msg: &str, fields: &[(&str, &dyn Display)]) {
-///         eprintln!("WARN {msg} {}", fields.len());
-///     }
-/// }
-///
-/// let kc = Keychain::options()
-///     .logger(Stderr)
-///     .open("tests/data/test.keychain-db")?;
-/// # Ok::<(), keychainbreaker::Error>(())
-/// ```
-#[derive(Default)]
-#[must_use]
-pub struct OpenOptions {
-    logger: Option<Box<dyn Logger>>,
-}
-
-impl fmt::Debug for OpenOptions {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OpenOptions")
-            .field("logger", &self.logger.is_some())
-            .finish()
-    }
-}
-
-impl OpenOptions {
-    /// Options that discard the library's diagnostics.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Sends the library's diagnostics to `logger`; by default they are discarded.
-    pub fn logger(mut self, logger: impl Logger + 'static) -> Self {
-        self.logger = Some(Box::new(logger));
-        self
-    }
-
-    /// Reads and parses the keychain file at `path`.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Io`] when the file cannot be read, otherwise as [`OpenOptions::open_bytes`].
-    pub fn open(self, path: impl AsRef<Path>) -> Result<Keychain> {
-        let path = path.as_ref();
-        let buf = std::fs::read(path).map_err(|source| Error::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        self.open_bytes(buf)
-    }
-
-    /// Parses a keychain held in memory. A slice is copied; a `Vec` is taken over.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::InvalidSignature`] when the data is not a keychain, [`Error::ParseFailed`] when
-    /// its structure is malformed.
-    pub fn open_bytes(self, buf: impl Into<Vec<u8>>) -> Result<Keychain> {
-        let logger = self.logger.unwrap_or_else(|| Box::new(NopLogger));
-        Keychain::parse(buf.into(), logger)
-    }
-}
-
-/// The login keychain of the current user, `~/Library/Keychains/login.keychain-db`, or `None`
-/// when the home directory is unknown.
-pub fn default_keychain_path() -> Option<PathBuf> {
-    std::env::home_dir()
-        .filter(|home| !home.as_os_str().is_empty())
-        .map(|home| {
-            home.join("Library")
-                .join("Keychains")
-                .join("login.keychain-db")
-        })
-}
-
 impl Keychain {
-    /// Reads and parses the keychain file at `path`; [`Keychain::options`] adds a logger.
+    /// Reads and parses the keychain file at `path`.
     ///
     /// ```
     /// use keychainbreaker::Keychain;
     ///
-    /// let mut kc = Keychain::open("tests/data/test.keychain-db")?;
-    /// kc.unlock_with_password("keychainbreaker-test")?;
-    /// for p in kc.generic_passwords()? {
-    ///     let password = p.password.as_deref().unwrap_or_default();
-    ///     println!(
-    ///         "{} {} {}",
-    ///         p.service,
-    ///         p.account,
-    ///         String::from_utf8_lossy(password)
-    ///     );
+    /// let mut keychain = Keychain::open("tests/data/test.keychain-db")?;
+    /// keychain.unlock_with_password("keychainbreaker-test")?;
+    /// for item in keychain.generic_passwords()? {
+    ///     let service = item.service.as_deref().unwrap_or_default();
+    ///     let password = item.password.as_deref().unwrap_or_default();
+    ///     println!("{service} {}", String::from_utf8_lossy(password));
     /// }
     /// # Ok::<(), keychainbreaker::Error>(())
     /// ```
     ///
     /// # Errors
     ///
-    /// As [`OpenOptions::open`].
+    /// [`Error::Io`] when the file cannot be read, otherwise as [`Keychain::from_bytes`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        OpenOptions::new().open(path)
+        let path = path.as_ref();
+        let bytes = std::fs::read(path).map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_bytes(bytes)
     }
 
     /// Parses a keychain held in memory. A slice is copied; a `Vec` is taken over.
     ///
+    /// ```
+    /// use keychainbreaker::Keychain;
+    ///
+    /// let bytes = std::fs::read("tests/data/test.keychain-db").unwrap();
+    /// let keychain = Keychain::from_bytes(bytes)?;
+    /// assert!(!keychain.is_unlocked());
+    /// # Ok::<(), keychainbreaker::Error>(())
+    /// ```
+    ///
     /// # Errors
     ///
-    /// As [`OpenOptions::open_bytes`].
-    pub fn open_bytes(buf: impl Into<Vec<u8>>) -> Result<Self> {
-        OpenOptions::new().open_bytes(buf)
-    }
-
-    /// Options for opening a keychain, such as a [`Logger`].
-    pub fn options() -> OpenOptions {
-        OpenOptions::new()
-    }
-
-    fn parse(buf: Vec<u8>, logger: Box<dyn Logger>) -> Result<Self> {
-        let header = parse_file_header(&buf)?;
+    /// [`Error::InvalidSignature`] when the data is not a keychain, [`Error::ParseFailed`] when
+    /// its structure is malformed.
+    pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Result<Self> {
+        let buf = bytes.into();
+        let header = FileHeader::parse(&buf)?;
         if !header.is_keychain() {
             return Err(Error::InvalidSignature);
         }
         let mut tables = HashMap::new();
-        for offset in parse_table_directory(&buf, header.table_directory_offset)? {
-            match parse_table(&buf, offset) {
+        for offset in header.table_offsets(&buf)? {
+            match Table::parse(&buf, offset) {
                 Ok(table) => {
                     let _ = tables.entry(table.id).or_insert(table);
                 }
-                Err(error) => {
-                    logger.debug("table skipped", &[("offset", &offset), ("error", &error)]);
-                }
+                Err(error) => log::debug!(offset, error:%; "table skipped"),
             }
         }
-        attach_schemas(&buf, &mut tables)?;
+        let schemas = schema::discover(&buf, &tables)?;
 
-        let meta = tables
-            .get(&TABLE_METADATA)
+        let metadata = tables
+            .get(&TableId::METADATA)
             .ok_or_else(|| Reason::from("metadata table not found"))?;
-        let db_blob_offset = meta.offset.saturating_add(METADATA_DB_BLOB_OFFSET);
-        let db_blob = parse_db_blob(&buf, db_blob_offset)?;
-        let kc = Self {
+        let db_blob_offset = metadata.offset.saturating_add(METADATA_DB_BLOB_OFFSET);
+        let db_blob = DbBlob::parse(&buf, db_blob_offset)?;
+        let keychain = Self {
             buf,
             tables,
+            schemas,
             db_blob,
             db_blob_offset,
-            logger,
             secrets: None,
         };
-        kc.log_layout(&header);
-        Ok(kc)
+        keychain.log_layout(&header);
+        Ok(keychain)
+    }
+
+    /// The login keychain of the current user, `~/Library/Keychains/login.keychain-db`, or `None`
+    /// when the home directory is unknown.
+    pub fn default_path() -> Option<PathBuf> {
+        std::env::home_dir()
+            .filter(|home| !home.as_os_str().is_empty())
+            .map(|home| {
+                home.join("Library")
+                    .join("Keychains")
+                    .join("login.keychain-db")
+            })
     }
 
     fn log_layout(&self, header: &FileHeader) {
+        if !log::log_enabled!(log::Level::Debug) {
+            return;
+        }
         let mut tables: Vec<&Table> = self.tables.values().collect();
         tables.sort_unstable_by_key(|table| table.id);
         for table in tables {
-            self.logger.debug(
-                "table",
-                &[
-                    ("name", &table_name(table.id)),
-                    ("id", &hex32(table.id)),
-                    ("records", &table.record_offsets.len()),
-                ],
+            log::debug!(
+                name:% = table.id,
+                id:% = hex32(table.id.0),
+                records = table.record_offsets.len();
+                "table"
             );
         }
-        self.logger.debug(
-            "parsed keychain",
-            &[
-                ("version", &hex32(header.version)),
-                ("tables", &self.tables.len()),
-                ("blob_version", &hex32(self.db_blob.version)),
-                ("salt_len", &self.db_blob.salt.len()),
-            ],
+        log::debug!(
+            version:% = hex32(header.version),
+            tables = self.tables.len(),
+            blob_version:% = hex32(self.db_blob.version),
+            salt_len = self.db_blob.salt.len();
+            "parsed keychain"
         );
     }
 
+    /// The records of a table, read through its schema, or `None` when the keychain has no such
+    /// table.
+    fn table_records(
+        &self,
+        id: TableId,
+    ) -> Result<Option<impl ExactSizeIterator<Item = Result<Record<'_>, Reason>>>, Reason> {
+        let Some(table) = self.tables.get(&id) else {
+            return Ok(None);
+        };
+        let schema = self
+            .schemas
+            .get(&id)
+            .ok_or_else(|| format!("no schema for table {id}"))?;
+        Ok(Some(table.records(&self.buf, schema)))
+    }
+
     /// The wrapped database key that follows the database blob header.
-    pub(crate) fn encrypted_db_key(&self) -> Result<&[u8]> {
+    fn encrypted_db_key(&self) -> Result<&[u8]> {
         let blob = self.buf.get(self.db_blob_offset..).unwrap_or_default();
         Ok(self.db_blob.ciphertext(blob)?)
     }
@@ -241,8 +183,8 @@ impl Keychain {
     ///
     /// ```
     /// # use keychainbreaker::Keychain;
-    /// let kc = Keychain::open("tests/data/test.keychain-db")?;
-    /// assert!(kc.password_hash()?.starts_with("$keychain$*fc143c45"));
+    /// let keychain = Keychain::open("tests/data/test.keychain-db")?;
+    /// assert!(keychain.password_hash()?.starts_with("$keychain$*fc143c45"));
     /// # Ok::<(), keychainbreaker::Error>(())
     /// ```
     ///
@@ -257,6 +199,46 @@ impl Keychain {
             hex::encode(self.db_blob.iv),
             hex::encode(encrypted)
         ))
+    }
+
+    /// The conventional location of this keychain's entropy file, `/var/db/SystemKeys/<SALT>`,
+    /// where macOS 26.4 and later store the secret that [`Keychain::unlock_with_entropy`] needs,
+    /// one file per keychain. The name is the salt in uppercase hex, the value
+    /// `security show-keychain-info -s` prints.
+    ///
+    /// The directory is readable only by root and only while System Integrity Protection is
+    /// disabled. Apple's Technical Note TN3137 says the name, location and format are not an API
+    /// and may change.
+    ///
+    /// ```
+    /// # use keychainbreaker::Keychain;
+    /// let keychain = Keychain::open("tests/data/test.keychain-db")?;
+    /// assert_eq!(
+    ///     keychain.entropy_path().to_str(),
+    ///     Some("/var/db/SystemKeys/FC143C45CCE245F3E54FBB39141A894E2870DD85"),
+    /// );
+    /// # Ok::<(), keychainbreaker::Error>(())
+    /// ```
+    pub fn entropy_path(&self) -> PathBuf {
+        entropy::path_for(&self.db_blob.salt)
+    }
+}
+
+impl TryFrom<Vec<u8>> for Keychain {
+    type Error = Error;
+
+    /// Parses a keychain, as [`Keychain::from_bytes`] does.
+    fn try_from(bytes: Vec<u8>) -> Result<Self> {
+        Self::from_bytes(bytes)
+    }
+}
+
+impl TryFrom<&[u8]> for Keychain {
+    type Error = Error;
+
+    /// Parses a copy of a keychain, as [`Keychain::from_bytes`] does.
+    fn try_from(bytes: &[u8]) -> Result<Self> {
+        Self::from_bytes(bytes)
     }
 }
 

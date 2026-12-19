@@ -1,32 +1,55 @@
 //! Diagnostics in the format of Go's `log/slog` text handler without the time, as the Go CLI
 //! writes them.
 
-use std::fmt::{self, Write as _};
+use std::fmt::Write as _;
 
-use keychainbreaker::Logger;
+use log::kv::{Error, Key, Value, VisitSource};
+use log::{LevelFilter, Log, Metadata, Record};
 
-/// Writes each event to stderr as one `level=... msg=... key=value` line.
-pub(crate) struct TextLogger;
+/// Writes each log record to stderr as one `level=... msg=... key=value` line.
+struct TextLogger;
 
-impl Logger for TextLogger {
-    fn debug(&self, msg: &str, fields: &[(&str, &dyn fmt::Display)]) {
-        stderr!("{}", format_line("DEBUG", msg, fields));
-    }
+static LOGGER: TextLogger = TextLogger;
 
-    fn warn(&self, msg: &str, fields: &[(&str, &dyn fmt::Display)]) {
-        stderr!("{}", format_line("WARN", msg, fields));
+/// Shows the library's diagnostics on stderr.
+pub(crate) fn enable() {
+    if log::set_logger(&LOGGER).is_ok() {
+        log::set_max_level(LevelFilter::Debug);
     }
 }
 
-fn format_line(level: &str, msg: &str, fields: &[(&str, &dyn fmt::Display)]) -> String {
-    let mut line = format!("level={level} msg=");
-    append_value(&mut line, msg);
-    for (key, value) in fields {
-        let _ = write!(line, " {key}=");
-        append_value(&mut line, &value.to_string());
+impl Log for TextLogger {
+    fn enabled(&self, _: &Metadata<'_>) -> bool {
+        true
     }
+
+    fn log(&self, record: &Record<'_>) {
+        stderr!("{}", format_line(record));
+    }
+
+    fn flush(&self) {}
+}
+
+fn format_line(record: &Record<'_>) -> String {
+    let mut line = format!("level={} msg=", record.level());
+    append_value(&mut line, &record.args().to_string());
+    record
+        .key_values()
+        .visit(&mut Fields(&mut line))
+        .unwrap_or_default();
     line.push('\n');
     line
+}
+
+/// Appends each key-value of a record as ` key=value`.
+struct Fields<'a>(&'a mut String);
+
+impl<'kvs> VisitSource<'kvs> for Fields<'_> {
+    fn visit_pair(&mut self, key: Key<'kvs>, value: Value<'kvs>) -> Result<(), Error> {
+        let _ = write!(self.0, " {key}=");
+        append_value(self.0, &value.to_string());
+        Ok(())
+    }
 }
 
 /// Appends a value bare when it is a plain token, and quoted otherwise.
@@ -78,27 +101,42 @@ const fn is_print(c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use log::Level;
+
     use super::*;
+
+    fn line(level: Level, msg: &str, fields: &[(&str, &str)]) -> String {
+        format_line(
+            &Record::builder()
+                .level(level)
+                .args(format_args!("{msg}"))
+                .key_values(&fields)
+                .build(),
+        )
+    }
 
     #[test]
     fn plain_values_stay_bare() {
-        let fields: [(&str, &dyn fmt::Display); 2] = [("id", &"0x80000000"), ("records", &2)];
         assert_eq!(
-            format_line("DEBUG", "table", &fields),
+            line(
+                Level::Debug,
+                "table",
+                &[("id", "0x80000000"), ("records", "2")]
+            ),
             "level=DEBUG msg=table id=0x80000000 records=2\n"
         );
     }
 
     #[test]
     fn values_that_would_break_the_line_are_quoted() {
-        let fields: [(&str, &dyn fmt::Display); 4] = [
-            ("error", &"invalid record size"),
-            ("empty", &""),
-            ("eq", &"a=b"),
-            ("path", &r"C:\dir"),
+        let fields = [
+            ("error", "invalid record size"),
+            ("empty", ""),
+            ("eq", "a=b"),
+            ("path", r"C:\dir"),
         ];
         assert_eq!(
-            format_line("WARN", "records skipped", &fields),
+            line(Level::Warn, "records skipped", &fields),
             "level=WARN msg=\"records skipped\" error=\"invalid record size\" empty=\"\" \
              eq=\"a=b\" path=C:\\dir\n"
         );

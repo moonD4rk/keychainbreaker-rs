@@ -7,6 +7,7 @@ use des::TdesEde3;
 use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
 use sha2::Sha256;
+use zeroize::Zeroizing;
 
 use crate::error::{Error, Reason};
 
@@ -36,12 +37,16 @@ pub(crate) fn decrypt_cbc(key: &Key, iv: &[u8; IV_LEN], data: &[u8]) -> Result<V
     let decrypted = Decryptor::<TdesEde3>::new(key.into(), iv.into())
         .decrypt_padded::<NoPadding>(&mut plain)
         .map_err(|_| "ciphertext not aligned to block size")?;
-    let pad = decrypted.last().map_or(0, |&b| usize::from(b));
+    let pad = decrypted.last().map_or(0, |&byte| usize::from(byte));
     if pad == 0 || pad > BLOCK_SIZE {
         return Err(format!("invalid padding value {pad}").into());
     }
     let len = decrypted.len() - pad;
-    if decrypted.iter().skip(len).any(|&b| usize::from(b) != pad) {
+    if decrypted
+        .iter()
+        .skip(len)
+        .any(|&byte| usize::from(byte) != pad)
+    {
         return Err("padding verification failed".into());
     }
     plain.truncate(len);
@@ -52,13 +57,17 @@ pub(crate) fn decrypt_cbc(key: &Key, iv: &[u8; IV_LEN], data: &[u8]) -> Result<V
 /// bytes, decrypt again with the record's IV.
 pub(crate) fn unwrap_key(wrapped: &[u8], iv: &[u8; IV_LEN], db_key: &Key) -> Result<Key, Reason> {
     let plain = decrypt_cbc(db_key, &CMS_WRAP_IV, wrapped)
-        .map_err(|e| format!("key unwrap stage 1: {e}"))?;
-    let mut reversed: [u8; STAGE_2_CIPHERTEXT_LEN] = *plain
-        .first_chunk()
-        .ok_or("decrypted blob too short for key unwrap")?;
+        .map(Zeroizing::new)
+        .map_err(|error| format!("key unwrap stage 1: {error}"))?;
+    let mut reversed: Zeroizing<[u8; STAGE_2_CIPHERTEXT_LEN]> = Zeroizing::new(
+        *plain
+            .first_chunk()
+            .ok_or("decrypted blob too short for key unwrap")?,
+    );
     reversed.reverse();
-    let unwrapped =
-        decrypt_cbc(db_key, iv, &reversed).map_err(|e| format!("key unwrap stage 2: {e}"))?;
+    let unwrapped = decrypt_cbc(db_key, iv, reversed.as_slice())
+        .map(Zeroizing::new)
+        .map_err(|error| format!("key unwrap stage 2: {error}"))?;
     let key = unwrapped
         .get(RECORD_KEY_PREFIX_LEN..)
         .ok_or("unwrapped key too short")?;
@@ -79,26 +88,27 @@ pub(crate) fn unwrap_private_key(
     db_key: &Key,
 ) -> Result<Vec<u8>, Reason> {
     let mut plain = decrypt_cbc(db_key, &CMS_WRAP_IV, wrapped)
-        .map_err(|e| format!("private key unwrap stage 1: {e}"))?;
+        .map_err(|error| format!("private key unwrap stage 1: {error}"))?;
     plain.reverse();
-    decrypt_cbc(db_key, iv, &plain).map_err(|e| format!("private key unwrap stage 2: {e}").into())
+    decrypt_cbc(db_key, iv, &plain)
+        .map_err(|error| format!("private key unwrap stage 2: {error}").into())
 }
 
 /// Derives the master key with PBKDF2-HMAC-SHA1 from a passphrase: the password, or on macOS
 /// 26.4 and later the output of [`mix_entropy`].
-pub(crate) fn derive_master_key(passphrase: &[u8], salt: &[u8]) -> Key {
-    let mut key = [0; KEY_LEN];
-    pbkdf2::pbkdf2_hmac::<Sha1>(passphrase, salt, PBKDF2_ITERATIONS, &mut key);
+pub(crate) fn derive_master_key(passphrase: &[u8], salt: &[u8]) -> Zeroizing<Key> {
+    let mut key = Zeroizing::new([0; KEY_LEN]);
+    pbkdf2::pbkdf2_hmac::<Sha1>(passphrase, salt, PBKDF2_ITERATIONS, key.as_mut_slice());
     key
 }
 
 /// Folds the entropy into the password the way macOS 26.4 and later do before PBKDF2: the
 /// entropy is the HMAC-SHA256 key and the password is the message, as in an HKDF extract step.
-pub(crate) fn mix_entropy(entropy: &[u8], password: &[u8]) -> Result<[u8; 32], Error> {
+pub(crate) fn mix_entropy(entropy: &[u8], password: &[u8]) -> Result<Zeroizing<[u8; 32]>, Error> {
     let mut mac = Hmac::<Sha256>::new_from_slice(entropy)
-        .map_err(|_| Error::InvalidEntropy("entropy is not a usable HMAC key".into()))?;
+        .map_err(|_| Error::invalid_entropy("entropy is not a usable HMAC key"))?;
     mac.update(password);
-    Ok(mac.finalize().into_bytes().into())
+    Ok(Zeroizing::new(mac.finalize().into_bytes().into()))
 }
 
 #[cfg(test)]
@@ -134,11 +144,11 @@ mod tests {
     // A known answer computed independently (Python hashlib) for the macOS 26.4 derivation.
     #[test]
     fn entropy_derivation_known_answer() {
-        let entropy: [u8; 32] = core::array::from_fn(|i| u8::try_from(i).unwrap());
-        let salt: [u8; 20] = core::array::from_fn(|i| u8::try_from(i).unwrap());
+        let entropy: [u8; 32] = core::array::from_fn(|index| u8::try_from(index).unwrap());
+        let salt: [u8; 20] = core::array::from_fn(|index| u8::try_from(index).unwrap());
         let passphrase = mix_entropy(&entropy, b"keychainbreaker-test").unwrap();
         assert_eq!(
-            hex::encode(derive_master_key(&passphrase, &salt)),
+            hex::encode(derive_master_key(passphrase.as_slice(), &salt)),
             "1a2f1bb88ccae9b1e61567cefd567b0c14517c7a6e4cc987"
         );
     }
@@ -208,8 +218,11 @@ mod tests {
             [0x55; KEY_LEN]
         );
 
-        let err = unwrap_key(&wrap(&db_key, &iv, &[0x55; KEY_LEN]), &iv, &db_key).unwrap_err();
-        assert_eq!(err, "invalid unwrapped key length: got 20, want 24".into());
+        let error = unwrap_key(&wrap(&db_key, &iv, &[0x55; KEY_LEN]), &iv, &db_key).unwrap_err();
+        assert_eq!(
+            error,
+            "invalid unwrapped key length: got 20, want 24".into()
+        );
     }
 
     #[test]

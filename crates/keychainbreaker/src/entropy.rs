@@ -7,37 +7,14 @@ use base64::engine::general_purpose::STANDARD;
 use roxmltree::{Document, Node, ParsingOptions};
 
 use crate::error::{Error, Result};
-use crate::keychain::Keychain;
 
 /// Where macOS 26.4 and later keep login keychain entropy files. It is a fixed macOS path, so it
 /// is always joined with `/`, whatever the host's separator.
 const SYSTEM_KEYS_DIR: &str = "/var/db/SystemKeys";
 
-impl Keychain {
-    /// The conventional location of this keychain's entropy file, `/var/db/SystemKeys/<SALT>`,
-    /// where macOS 26.4 and later store the secret that [`Keychain::unlock_with_entropy`] needs,
-    /// one file per keychain. The name is the salt in uppercase hex, the value
-    /// `security show-keychain-info -s` prints.
-    ///
-    /// The directory is readable only by root and only while System Integrity Protection is
-    /// disabled. Apple's Technical Note TN3137 says the name, location and format are not an API
-    /// and may change.
-    ///
-    /// ```
-    /// # use keychainbreaker::Keychain;
-    /// let kc = Keychain::open("tests/data/test.keychain-db")?;
-    /// assert_eq!(
-    ///     kc.entropy_path().to_str(),
-    ///     Some("/var/db/SystemKeys/FC143C45CCE245F3E54FBB39141A894E2870DD85"),
-    /// );
-    /// # Ok::<(), keychainbreaker::Error>(())
-    /// ```
-    pub fn entropy_path(&self) -> PathBuf {
-        PathBuf::from(format!(
-            "{SYSTEM_KEYS_DIR}/{}",
-            hex::encode_upper(self.db_blob.salt)
-        ))
-    }
+/// The entropy file of the keychain with this salt: its name is the salt in uppercase hex.
+pub(crate) fn path_for(salt: &[u8]) -> PathBuf {
+    PathBuf::from(format!("{SYSTEM_KEYS_DIR}/{}", hex::encode_upper(salt)))
 }
 
 /// Extracts the raw secret from the contents of an entropy file.
@@ -49,15 +26,16 @@ impl Keychain {
 ///
 /// [`Error::InvalidEntropy`] when `plist` is not such a property list.
 pub fn decode_entropy(plist: &[u8]) -> Result<Vec<u8>> {
-    let text = core::str::from_utf8(plist)
-        .map_err(|e| Error::InvalidEntropy(format!("parse entropy plist: {e}")))?;
+    const PARSE: &str = "parse entropy plist";
+    let text =
+        core::str::from_utf8(plist).map_err(|error| Error::invalid_entropy_from(PARSE, error))?;
     let options = ParsingOptions {
         allow_dtd: true,
         nodes_limit: 1024,
         ..ParsingOptions::default()
     };
     let doc = Document::parse_with_options(text, options)
-        .map_err(|e| Error::InvalidEntropy(format!("parse entropy plist: {e}")))?;
+        .map_err(|error| Error::invalid_entropy_from(PARSE, error))?;
     let encoded: String = doc
         .root_element()
         .children()
@@ -70,13 +48,11 @@ pub fn decode_entropy(plist: &[u8]) -> Result<Vec<u8>> {
         .filter(|c| !c.is_whitespace())
         .collect();
     if encoded.is_empty() {
-        return Err(Error::InvalidEntropy(
-            "entropy plist has no data element".into(),
-        ));
+        return Err(Error::invalid_entropy("entropy plist has no data element"));
     }
     STANDARD
         .decode(encoded)
-        .map_err(|e| Error::InvalidEntropy(format!("decode entropy: {e}")))
+        .map_err(|error| Error::invalid_entropy_from("decode entropy", error))
 }
 
 #[cfg(test)]
@@ -112,11 +88,25 @@ AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=
             assert!(
                 matches!(
                     decode_entropy(input.as_bytes()),
-                    Err(Error::InvalidEntropy(_))
+                    Err(Error::InvalidEntropy { .. })
                 ),
                 "{name}"
             );
         }
         assert!(decode_entropy(&[0xFF]).is_err());
+    }
+
+    #[test]
+    fn keeps_the_decoding_error_as_the_source() {
+        use std::error::Error as _;
+
+        let error =
+            decode_entropy(br#"<plist version="1.0"><data>!!!!</data></plist>"#).unwrap_err();
+        assert_eq!(error.to_string(), "decode entropy");
+        assert!(error.source().unwrap().is::<base64::DecodeError>());
+
+        let error = decode_entropy(br#"<plist version="1.0"><dict/></plist>"#).unwrap_err();
+        assert_eq!(error.to_string(), "entropy plist has no data element");
+        assert!(error.source().is_none());
     }
 }

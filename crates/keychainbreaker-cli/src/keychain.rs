@@ -5,51 +5,44 @@ use std::path::Path;
 use std::{fmt, fs};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use keychainbreaker::{Keychain, MASTER_KEY_LEN, decode_entropy, default_keychain_path};
+use keychainbreaker::{Keychain, MASTER_KEY_LEN, decode_entropy};
 
 use crate::cli::Credentials;
-use crate::logger::TextLogger;
 
 /// Opens the keychain at `file`, or the login keychain, after naming it on stderr.
-pub(crate) fn open_keychain(file: Option<&Path>, verbose: bool) -> Result<Keychain> {
+pub(crate) fn open_keychain(file: Option<&Path>) -> Result<Keychain> {
     let path = match file.filter(|path| !path.as_os_str().is_empty()) {
         Some(path) => path.to_path_buf(),
-        None => default_keychain_path().context("locate the login keychain: no home directory")?,
+        None => Keychain::default_path().context("locate the login keychain: no home directory")?,
     };
     stderrln!("Keychain: {}", path.display());
-    let options = Keychain::options();
-    let options = if verbose {
-        options.logger(TextLogger)
-    } else {
-        options
-    };
-    Ok(options.open(&path)?)
+    Ok(Keychain::open(&path)?)
 }
 
 /// Unlocks with the credential the flags give. A wrong or unusable credential leaves the
 /// keychain locked with a warning, so the metadata of every record still exports.
-pub(crate) fn unlock_or_warn(kc: &mut Keychain, credentials: &Credentials) -> Result<()> {
-    match credentials.unlock(kc) {
-        Err(err) if is_wrong_key(&err) => {
-            stderrln!("Warning: {err}; exporting metadata only");
+pub(crate) fn unlock_or_warn(keychain: &mut Keychain, credentials: &Credentials) -> Result<()> {
+    match credentials.unlock(keychain) {
+        Err(error) if is_wrong_key(&error) => {
+            stderrln!("Warning: {error}; exporting metadata only");
             Ok(())
         }
         result => result,
     }
 }
 
-fn is_wrong_key(err: &anyhow::Error) -> bool {
-    err.is::<EntropyUnreadable>()
-        || matches!(err.downcast_ref(), Some(keychainbreaker::Error::WrongKey))
+fn is_wrong_key(error: &anyhow::Error) -> bool {
+    error.is::<EntropyUnreadable>()
+        || matches!(error.downcast_ref(), Some(keychainbreaker::Error::WrongKey))
 }
 
 impl Credentials {
-    fn unlock(&self, kc: &mut Keychain) -> Result<()> {
+    fn unlock(&self, keychain: &mut Keychain) -> Result<()> {
         if let Some(key) = &self.key {
-            return Ok(kc.unlock_with_key(&parse_key(key)?)?);
+            return Ok(keychain.unlock_with_key(&parse_key(key)?)?);
         }
         let password = self.read_password()?;
-        self.unlock_with_password(kc, &password)
+        self.unlock_with_password(keychain, &password)
     }
 
     fn read_password(&self) -> Result<Vec<u8>> {
@@ -63,18 +56,18 @@ impl Credentials {
     /// Tries the password alone, then folds in the entropy file that macOS 26.4 and later
     /// require. An explicit `--entropy` is used directly; otherwise the file is read from its
     /// conventional path only after the password alone fails, so older keychains never touch it.
-    fn unlock_with_password(&self, kc: &mut Keychain, password: &[u8]) -> Result<()> {
+    fn unlock_with_password(&self, keychain: &mut Keychain, password: &[u8]) -> Result<()> {
         if let Some(path) = &self.entropy {
             let entropy = read_entropy_file(path)?;
-            return Ok(kc.unlock_with_entropy(password, &entropy)?);
+            return Ok(keychain.unlock_with_entropy(password, &entropy)?);
         }
-        let wrong_key = match kc.unlock_with_password(password) {
-            Err(err @ keychainbreaker::Error::WrongKey) => err,
+        let wrong_key = match keychain.unlock_with_password(password) {
+            Err(error @ keychainbreaker::Error::WrongKey) => error,
             result => return Ok(result?),
         };
-        match read_entropy_file(&kc.entropy_path()) {
-            Ok(entropy) => Ok(kc.unlock_with_entropy(password, &entropy)?),
-            Err(err) if is_not_found(&err) => Err(wrong_key.into()),
+        match read_entropy_file(&keychain.entropy_path()) {
+            Ok(entropy) => Ok(keychain.unlock_with_entropy(password, &entropy)?),
+            Err(error) if is_not_found(&error) => Err(wrong_key.into()),
             Err(read_error) => Err(EntropyUnreadable {
                 wrong_key,
                 read_error,
@@ -96,9 +89,10 @@ fn read_entropy_file(path: &Path) -> Result<Vec<u8>> {
     decode_entropy(&data).with_context(|| path.display().to_string())
 }
 
-fn is_not_found(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<io::Error>()
-        .is_some_and(|err| err.kind() == io::ErrorKind::NotFound)
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
 /// The password alone failed and the entropy file could not be read. Unless the process is root
@@ -181,9 +175,12 @@ mod tests {
         let key = parse_key(hex).unwrap();
         assert_eq!(parse_key(&format!(" 0x{hex}\n")).unwrap(), key);
 
-        let err = parse_key("not hex").unwrap_err();
-        assert!(format!("{err:#}").starts_with("decode --key: "), "{err:#}");
-        let err = parse_key(&hex[..46]).unwrap_err();
-        assert_eq!(err.to_string(), "master key is 23 bytes, want 24");
+        let error = parse_key("not hex").unwrap_err();
+        assert!(
+            format!("{error:#}").starts_with("decode --key: "),
+            "{error:#}"
+        );
+        let error = parse_key(&hex[..46]).unwrap_err();
+        assert_eq!(error.to_string(), "master key is 23 bytes, want 24");
     }
 }
