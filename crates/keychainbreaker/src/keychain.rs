@@ -8,7 +8,7 @@ use crate::error::{Error, Reason, Result};
 use crate::logger::{Logger, NopLogger};
 use crate::parse::{
     DbBlob, FileHeader, METADATA_DB_BLOB_OFFSET, TABLE_METADATA, Table, parse_db_blob,
-    parse_file_header, parse_table, parse_table_directory, span, table_name,
+    parse_file_header, parse_table, parse_table_directory, table_name,
 };
 use crate::records::Secrets;
 use crate::schema::attach_schemas;
@@ -228,17 +228,8 @@ impl Keychain {
 
     /// The wrapped database key that follows the database blob header.
     pub(crate) fn encrypted_db_key(&self) -> Result<&[u8]> {
-        let blob = &self.db_blob;
-        blob.total_length
-            .checked_sub(blob.crypto_start)
-            .and_then(|len| {
-                let start = self
-                    .db_blob_offset
-                    .checked_add(blob.crypto_start as usize)?;
-                span(&self.buf, start, len as usize)
-            })
-            .filter(|encrypted| !encrypted.is_empty())
-            .ok_or_else(|| Error::ParseFailed("encrypted database key out of bounds".into()))
+        let blob = self.buf.get(self.db_blob_offset..).unwrap_or_default();
+        Ok(self.db_blob.ciphertext(blob)?)
     }
 
     /// The keychain password hash for offline cracking, `$keychain$*<salt>*<iv>*<ciphertext>` in

@@ -3,11 +3,11 @@
 use std::collections::HashMap;
 
 use crate::crypto::{Key, decrypt_cbc, unwrap_private_key};
-use crate::error::{Error, Reason, Result};
+use crate::error::{Reason, Result};
 use crate::keychain::Keychain;
 use crate::parse::{
     Record, SSGP_LABEL_LEN, TABLE_GENERIC_PASSWORD, TABLE_INTERNET_PASSWORD, TABLE_PRIVATE_KEY,
-    TABLE_X509_CERTIFICATE, parse_key_blob_header, parse_record, parse_ssgp, table_name,
+    TABLE_X509_CERTIFICATE, parse_key_blob_header, parse_ssgp, table_name,
 };
 use crate::schema::attr;
 use crate::types::{Certificate, GenericPassword, InternetPassword, PrivateKey};
@@ -42,8 +42,9 @@ impl Keychain {
     ///
     /// # Errors
     ///
-    /// [`Error::ParseFailed`] when the table has no schema. A record that cannot be decrypted
-    /// keeps its metadata and is reported to the logger, not as an error.
+    /// [`Error::ParseFailed`](crate::Error::ParseFailed) when the table has no schema. A record
+    /// that cannot be decrypted keeps its metadata and is reported to the logger, not as an
+    /// error.
     pub fn generic_passwords(&self) -> Result<Vec<GenericPassword>> {
         self.extract(TABLE_GENERIC_PASSWORD, decode_generic_password)
     }
@@ -111,12 +112,11 @@ impl Keychain {
         let Some(table) = self.tables.get(&table_id) else {
             return Ok(Vec::new());
         };
-        let schema = table.schema.as_ref().ok_or_else(|| {
-            Error::ParseFailed(format!("no schema for table {}", table_name(table_id)))
-        })?;
-        let mut records = Vec::with_capacity(table.record_offsets.len());
-        for &off in &table.record_offsets {
-            match parse_record(&self.buf, table.offset.saturating_add(off as usize), schema) {
+        let parsed = table.records(&self.buf)?;
+        let total = parsed.len();
+        let mut records = Vec::with_capacity(total);
+        for rec in parsed {
+            match rec {
                 Ok(rec) => records.push(rec),
                 Err(error) => self.logger.debug(
                     "record skipped",
@@ -124,7 +124,6 @@ impl Keychain {
                 ),
             }
         }
-        let total = table.record_offsets.len();
         if records.len() < total {
             self.logger.warn(
                 "records skipped",

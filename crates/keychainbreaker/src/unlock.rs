@@ -5,9 +5,7 @@ use crate::crypto::{
 };
 use crate::error::{Error, Reason, Result};
 use crate::keychain::Keychain;
-use crate::parse::{
-    Record, SSGP_LABEL_LEN, TABLE_SYMMETRIC_KEY, parse_key_blob_header, parse_record,
-};
+use crate::parse::{Record, SSGP_LABEL_LEN, TABLE_SYMMETRIC_KEY, parse_key_blob_header};
 use crate::records::{RecordKeys, Secrets};
 
 /// The length of a keychain master key, a three-key 3DES key.
@@ -100,28 +98,22 @@ impl Keychain {
     /// Unwraps the per-record keys in the SymmetricKey table, indexed by the SSGP label they
     /// serve.
     fn recover_record_keys(&self, db_key: &Key) -> Result<RecordKeys> {
-        let (table, schema) = self
+        let records = self
             .tables
             .get(&TABLE_SYMMETRIC_KEY)
-            .and_then(|table| Some((table, table.schema.as_ref()?)))
+            .and_then(|table| table.records(&self.buf).ok())
             .ok_or_else(|| Reason::from("no SymmetricKey table"))?;
-        let keys: RecordKeys = table
-            .record_offsets
-            .iter()
-            .filter_map(|&off| {
-                let offset = table.offset.saturating_add(off as usize);
-                let rec = parse_record(&self.buf, offset, schema).ok()?;
-                let wrapped = parse_wrapped_key(&rec).ok()?;
+        let total = records.len();
+        let keys: RecordKeys = records
+            .filter_map(|rec| {
+                let wrapped = parse_wrapped_key(&rec.ok()?).ok()?;
                 let key = unwrap_key(wrapped.ciphertext, &wrapped.iv, db_key).ok()?;
                 Some((*wrapped.label, key))
             })
             .collect();
         self.logger.debug(
             "recovered record keys",
-            &[
-                ("keys", &keys.len()),
-                ("records", &table.record_offsets.len()),
-            ],
+            &[("keys", &keys.len()), ("records", &total)],
         );
         if keys.is_empty() {
             return Err(Error::WrongKey);

@@ -135,6 +135,23 @@ pub(crate) struct Table {
     pub(crate) schema: Option<TableSchema>,
 }
 
+impl Table {
+    /// Parses each record the table lists, through the table's schema.
+    pub(crate) fn records<'a>(
+        &'a self,
+        buf: &'a [u8],
+    ) -> Result<impl ExactSizeIterator<Item = Result<Record<'a>, Reason>>, Reason> {
+        let schema = self
+            .schema
+            .as_ref()
+            .ok_or_else(|| format!("no schema for table {}", table_name(self.id)))?;
+        Ok(self
+            .record_offsets
+            .iter()
+            .map(move |&off| parse_record(buf, self.offset.saturating_add(off as usize), schema)))
+    }
+}
+
 pub(crate) fn parse_table(buf: &[u8], offset: usize) -> Result<Table, Reason> {
     let (id, count) = span(buf, offset, TABLE_HEADER_LEN)
         .and_then(|header| Some((read_u32(header, 4)?, read_u32(header, 8)?)))
@@ -177,6 +194,21 @@ pub(crate) fn parse_db_blob(buf: &[u8], offset: usize) -> Result<DbBlob, Reason>
         .ok_or_else(|| "database blob exceeds the file".into())
 }
 
+impl DbBlob {
+    /// The wrapped database key in `blob`, which starts with the database blob.
+    pub(crate) fn ciphertext<'a>(&self, blob: &'a [u8]) -> Result<&'a [u8], Reason> {
+        wrapped_key(blob, self.crypto_start, self.total_length)
+            .ok_or_else(|| "encrypted database key out of bounds".into())
+    }
+}
+
+/// The bytes from `crypto_start` to `total_length` of a blob that starts `blob`: where the
+/// database blob and every key blob keep their wrapped key.
+fn wrapped_key(blob: &[u8], crypto_start: u32, total_length: u32) -> Option<&[u8]> {
+    let len = total_length.checked_sub(crypto_start)?;
+    span(blob, crypto_start as usize, len as usize).filter(|key| !key.is_empty())
+}
+
 /// A Secure Storage Group Password: the encrypted password of a password record, filed under a
 /// label that names its record key.
 #[derive(Debug)]
@@ -201,7 +233,7 @@ pub(crate) fn parse_ssgp(buf: &[u8]) -> Result<Ssgp<'_>, Reason> {
     })
 }
 
-/// Starts every wrapped key: the database blob's key, symmetric keys and private keys.
+/// The header of the key blob in a symmetric or private key record, ahead of its wrapped key.
 #[derive(Debug)]
 pub(crate) struct KeyBlobHeader {
     crypto_start: u32,
@@ -227,12 +259,9 @@ pub(crate) fn parse_key_blob_header(buf: &[u8]) -> Result<KeyBlobHeader, Reason>
 }
 
 impl KeyBlobHeader {
-    /// The wrapped key that follows the header in `buf`.
-    pub(crate) fn ciphertext<'a>(&self, buf: &'a [u8]) -> Result<&'a [u8], Reason> {
-        self.total_length
-            .checked_sub(self.crypto_start)
-            .and_then(|len| span(buf, self.crypto_start as usize, len as usize))
-            .filter(|wrapped| !wrapped.is_empty())
+    /// The wrapped key in `blob`, which starts with this header.
+    pub(crate) fn ciphertext<'a>(&self, blob: &'a [u8]) -> Result<&'a [u8], Reason> {
+        wrapped_key(blob, self.crypto_start, self.total_length)
             .ok_or_else(|| "wrapped key out of bounds".into())
     }
 

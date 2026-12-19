@@ -9,8 +9,8 @@ use time::{OffsetDateTime, PrimitiveDateTime};
 
 use crate::error::Reason;
 use crate::parse::{
-    Record, TABLE_SCHEMA_ATTRIBUTES, TABLE_SCHEMA_INFO, TIME_DATE_LEN, Table, UINT32_LEN,
-    parse_record, read_u32, span,
+    Record, TABLE_SCHEMA_ATTRIBUTES, TABLE_SCHEMA_INFO, TIME_DATE_LEN, Table, UINT32_LEN, read_u32,
+    span,
 };
 
 /// Attribute names. Most are four-character codes; `PrintName`, `Alias` and the key attributes
@@ -133,16 +133,12 @@ fn schema_attributes_schema() -> TableSchema {
 
 /// Reads the SchemaAttributes table and gives every table the schema of its records.
 pub(crate) fn attach_schemas(buf: &[u8], tables: &mut HashMap<u32, Table>) -> Result<(), Reason> {
-    let bootstrap = schema_attributes_schema();
-    let attrs_table = tables.get(&TABLE_SCHEMA_ATTRIBUTES).ok_or_else(|| {
+    let attrs_table = tables.get_mut(&TABLE_SCHEMA_ATTRIBUTES).ok_or_else(|| {
         format!("SchemaAttributes table (0x{TABLE_SCHEMA_ATTRIBUTES:08X}) not found")
     })?;
+    attrs_table.schema = Some(schema_attributes_schema());
     let mut discovered: HashMap<u32, Vec<AttrDef>> = HashMap::new();
-    for &off in &attrs_table.record_offsets {
-        let offset = attrs_table.offset.saturating_add(off as usize);
-        let Ok(rec) = parse_record(buf, offset, &bootstrap) else {
-            continue;
-        };
+    for rec in attrs_table.records(buf)?.flatten() {
         let relation = rec.uint32_attr(attr::RELATION_ID);
         if relation == TABLE_SCHEMA_INFO {
             continue;
@@ -153,9 +149,6 @@ pub(crate) fn attach_schemas(buf: &[u8], tables: &mut HashMap<u32, Table>) -> Re
         });
     }
 
-    if let Some(attrs_table) = tables.get_mut(&TABLE_SCHEMA_ATTRIBUTES) {
-        attrs_table.schema = Some(bootstrap);
-    }
     for (id, attrs) in discovered {
         if let Some(table) = tables.get_mut(&id) {
             table.schema = Some(TableSchema::new(attrs));
