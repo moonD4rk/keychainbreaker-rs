@@ -5,11 +5,10 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.3.1"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.100"
 license = "Apache-2.0"
 authors = ["moonD4rk"]
 repository = "https://github.com/moonD4rk/keychainbreaker-rs"
-homepage = "https://github.com/moonD4rk/keychainbreaker-rs"
 documentation = "https://docs.rs/keychainbreaker"
 readme = "README.md"
 
@@ -19,40 +18,30 @@ readme = "README.md"
 # Cryptography (RustCrypto stack)
 des = "0.9"
 cbc = "0.2"
-cipher = "0.5"
 hmac = "0.13"
 sha1 = "0.11"
+sha2 = "0.11"
 pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 
-# Encoding helpers
+# Encoding and parsing
 hex = "0.4"
 base64 = "0.23"
+roxmltree = "0.21"
+time = "0.3"
 
 # Error derive
 thiserror = "2"
 
-# Time formatting (RFC 3339 with serde-well-known)
-time = { version = "0.3", features = [
-  "formatting",
-  "parsing",
-  "macros",
-  "serde-well-known",
-] }
-
-# Optional serde support (library) and JSON output (CLI)
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-
 # CLI-only
 clap = { version = "4", features = ["derive", "wrap_help"] }
-rpassword = "7"
+rpassword = "7.5.5"
 anyhow = "1"
-dirs = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
 
 # Dev / test
 assert_cmd = "2"
-predicates = "3"
-tempfile = "3"
 rsa = "0.9"
 x509-parser = "0.18"
 
@@ -110,14 +99,11 @@ incompatible_msrv = "deny"
 
 # Pedantic / cargo lints that are too noisy in practice. Documented allows
 # rather than silent skips so future contributors see them.
-module_name_repetitions = "allow"    # nested types like keychain::Keychain are fine
 must_use_candidate = "allow"         # noisy on plain data structs
-missing_errors_doc = "allow"         # add once API surface stabilizes
-missing_panics_doc = "allow"         # add once API surface stabilizes
 multiple_crate_versions = "allow"    # transitive deps frequently disagree
 doc_markdown = "allow"               # false positives on acronyms (FourCC, PKCS, RFC nnnn)
-trivially_copy_pass_by_ref = "allow" # serde skip_serializing_if requires &T
-redundant_pub_crate = "allow"        # crate-wide visibility needed by M2/M3 even if not now
+trivially_copy_pass_by_ref = "allow" # &[u8; 8] IVs as the cipher takes them; serde's skip_serializing_if
+redundant_pub_crate = "allow"        # contradicts rustc's unreachable_pub, which wants pub(crate)
 
 # release profile: same as Cargo default, but pinned for reproducibility
 [profile.release]
