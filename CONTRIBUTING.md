@@ -11,8 +11,8 @@ Thanks for considering a contribution. This project is a Rust port of <https://g
 ## Development Workflow
 
 ```bash
-# Format
-cargo fmt --all
+# Format (rustfmt.toml uses nightly-only options)
+cargo +nightly fmt --all
 
 # Lint (CI uses -D warnings; match this locally)
 cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -20,7 +20,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 # Test
 cargo test --workspace --all-features
 
-# Build the library without default features (verifies the `serde` feature gate)
+# Build the library alone
 cargo build -p keychainbreaker --no-default-features
 
 # Supply-chain check (requires cargo-deny; install via `cargo install cargo-deny`)

@@ -1,248 +1,238 @@
-//! Cryptographic primitives for keychain decryption.
-//!
-//! All primitives are crate-private and exposed only through the public
-//! `Keychain` unlock and extraction methods.
-
-#![expect(
-    clippy::indexing_slicing,
-    reason = "keyblob_decrypt indexes fixed-size arrays with inspection-obvious bounds"
-)]
+//! 3DES-CBC, Apple's RFC 3217 key unwrapping and the master key derivation.
 
 use cbc::Decryptor;
-use cbc::cipher::block_padding::Pkcs7;
+use cbc::cipher::block_padding::NoPadding;
 use cbc::cipher::{BlockModeDecrypt, KeyIvInit};
 use des::TdesEde3;
+use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
+use sha2::Sha256;
+use zeroize::Zeroizing;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Reason};
 
-/// 3DES block size in bytes.
-pub(crate) const BLOCK_SIZE: usize = 8;
+const BLOCK_SIZE: usize = 8;
+pub(crate) const IV_LEN: usize = BLOCK_SIZE;
+pub(crate) const KEY_LEN: usize = 24;
+const PBKDF2_ITERATIONS: u32 = 1000;
+/// The fixed IV of Apple's CMS key wrapping (RFC 3217).
+const CMS_WRAP_IV: [u8; IV_LEN] = [0x4a, 0xdd, 0xa2, 0x2c, 0x79, 0xe8, 0x21, 0x05];
+/// The stage 2 ciphertext of a record key, which stage 1 leaves reversed at the start.
+const STAGE_2_CIPHERTEXT_LEN: usize = 32;
+/// What precedes the key in the stage 2 plaintext of a record key.
+const RECORD_KEY_PREFIX_LEN: usize = 4;
 
-/// 3DES three-key EDE key length in bytes.
-pub(crate) const KEY_LENGTH: usize = 24;
+/// A three-key 3DES key: the master key, the database key or a record key.
+pub(crate) type Key = [u8; KEY_LEN];
 
-/// PBKDF2 iteration count Apple uses for keychain master-key derivation.
-pub(crate) const PBKDF2_ITER: u32 = 1000;
-
-/// Magic IV used by Apple as the outer wrap IV in the RFC 3217 two-stage
-/// key unwrap.
-pub(crate) const MAGIC_CMS_IV: [u8; 8] = [0x4a, 0xdd, 0xa2, 0x2c, 0x79, 0xe8, 0x21, 0x05];
-
-type TripleDesCbcDec = Decryptor<TdesEde3>;
-
-/// Decrypt a 3DES-CBC ciphertext with PKCS#7 padding.
-///
-/// Length and alignment checks are performed up front; the caller does not
-/// need to validate inputs.
-pub(crate) fn kc_decrypt(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+/// Decrypts 3DES-CBC ciphertext and strips its PKCS#7 padding.
+pub(crate) fn decrypt_cbc(key: &Key, iv: &[u8; IV_LEN], data: &[u8]) -> Result<Vec<u8>, Reason> {
     if data.is_empty() {
-        return Err(Error::Cipher("ciphertext is empty"));
+        return Err("ciphertext is empty".into());
     }
     if !data.len().is_multiple_of(BLOCK_SIZE) {
-        return Err(Error::Cipher("ciphertext not aligned to 8-byte block"));
+        return Err("ciphertext not aligned to block size".into());
     }
-    if key.len() != KEY_LENGTH {
-        return Err(Error::Cipher("invalid 3DES key length"));
+    let mut plain = data.to_vec();
+    let decrypted = Decryptor::<TdesEde3>::new(key.into(), iv.into())
+        .decrypt_padded::<NoPadding>(&mut plain)
+        .map_err(|_| "ciphertext not aligned to block size")?;
+    let pad = decrypted.last().map_or(0, |&byte| usize::from(byte));
+    if pad == 0 || pad > BLOCK_SIZE {
+        return Err(format!("invalid padding value {pad}").into());
     }
-    if iv.len() != BLOCK_SIZE {
-        return Err(Error::Cipher("invalid IV length"));
+    let len = decrypted.len() - pad;
+    if decrypted
+        .iter()
+        .skip(len)
+        .any(|&byte| usize::from(byte) != pad)
+    {
+        return Err("padding verification failed".into());
     }
-    let mut buf = data.to_vec();
-    let plain = TripleDesCbcDec::new_from_slices(key, iv)
-        .map_err(|_| Error::Cipher("invalid key or IV length"))?
-        .decrypt_padded::<Pkcs7>(&mut buf)
-        .map_err(|_| Error::Cipher("padding verification failed"))?;
-    Ok(plain.to_vec())
+    plain.truncate(len);
+    Ok(plain)
 }
 
-/// Apple's two-stage RFC 3217 key unwrap, symmetric-key variant.
-///
-/// Stage 1 decrypts with the magic IV. The first 32 bytes of plaintext are
-/// reversed in place. Stage 2 decrypts the reversed buffer with the
-/// caller-supplied IV. The 24-byte wrapped key sits at `plaintext[4..28]`.
-pub(crate) fn keyblob_decrypt(blob: &[u8], iv: &[u8], db_key: &[u8]) -> Result<Vec<u8>> {
-    let plain = kc_decrypt(db_key, &MAGIC_CMS_IV, blob)
-        .map_err(|e| Error::ParseFailed(format!("key unwrap stage 1: {e}")))?;
-    if plain.len() < 32 {
-        return Err(Error::ParseFailed(
-            "unwrapped blob too short for symmetric stage 2".into(),
-        ));
-    }
-    let mut rev = [0_u8; 32];
-    for (i, dst) in rev.iter_mut().enumerate() {
-        *dst = plain[31 - i];
-    }
-    let final_plain = kc_decrypt(db_key, iv, &rev)
-        .map_err(|e| Error::ParseFailed(format!("key unwrap stage 2: {e}")))?;
-    if final_plain.len() != 28 {
-        return Err(Error::ParseFailed(format!(
-            "invalid unwrapped key length: got {}, want 28",
-            final_plain.len()
-        )));
-    }
-    Ok(final_plain[4..28].to_vec())
+/// Unwraps a 24-byte symmetric key (RFC 3217): decrypt with the CMS IV, reverse the first 32
+/// bytes, decrypt again with the record's IV.
+pub(crate) fn unwrap_key(wrapped: &[u8], iv: &[u8; IV_LEN], db_key: &Key) -> Result<Key, Reason> {
+    let plain = decrypt_cbc(db_key, &CMS_WRAP_IV, wrapped)
+        .map(Zeroizing::new)
+        .map_err(|error| format!("key unwrap stage 1: {error}"))?;
+    let mut reversed: Zeroizing<[u8; STAGE_2_CIPHERTEXT_LEN]> = Zeroizing::new(
+        *plain
+            .first_chunk()
+            .ok_or("decrypted blob too short for key unwrap")?,
+    );
+    reversed.reverse();
+    let unwrapped = decrypt_cbc(db_key, iv, reversed.as_slice())
+        .map(Zeroizing::new)
+        .map_err(|error| format!("key unwrap stage 2: {error}"))?;
+    let key = unwrapped
+        .get(RECORD_KEY_PREFIX_LEN..)
+        .ok_or("unwrapped key too short")?;
+    key.try_into().map_err(|_| {
+        format!(
+            "invalid unwrapped key length: got {}, want {KEY_LEN}",
+            key.len()
+        )
+        .into()
+    })
 }
 
-/// Apple's two-stage RFC 3217 key unwrap, private-key variant.
-///
-/// Differs from [`keyblob_decrypt`] in that **all** stage-1 plaintext bytes
-/// are reversed (not just the first 32) and the full stage-2 plaintext is
-/// returned (no `[4..28]` slice).
-pub(crate) fn private_key_decrypt(blob: &[u8], iv: &[u8], db_key: &[u8]) -> Result<Vec<u8>> {
-    let plain = kc_decrypt(db_key, &MAGIC_CMS_IV, blob)
-        .map_err(|e| Error::ParseFailed(format!("private key unwrap stage 1: {e}")))?;
-    let rev: Vec<u8> = plain.iter().rev().copied().collect();
-    let final_plain = kc_decrypt(db_key, iv, &rev)
-        .map_err(|e| Error::ParseFailed(format!("private key unwrap stage 2: {e}")))?;
-    Ok(final_plain)
+/// Unwraps a private key like [`unwrap_key`], except that it reverses every byte, not just the
+/// first 32.
+pub(crate) fn unwrap_private_key(
+    wrapped: &[u8],
+    iv: &[u8; IV_LEN],
+    db_key: &Key,
+) -> Result<Vec<u8>, Reason> {
+    let mut plain = decrypt_cbc(db_key, &CMS_WRAP_IV, wrapped)
+        .map_err(|error| format!("private key unwrap stage 1: {error}"))?;
+    plain.reverse();
+    decrypt_cbc(db_key, iv, &plain)
+        .map_err(|error| format!("private key unwrap stage 2: {error}").into())
 }
 
-/// Derive the keychain master key from a password via PBKDF2-HMAC-SHA1
-/// with Apple's fixed iteration count of 1000 and a 24-byte output.
-pub(crate) fn generate_master_key(password: &str, salt: &[u8]) -> [u8; KEY_LENGTH] {
-    let mut out = [0_u8; KEY_LENGTH];
-    pbkdf2::pbkdf2_hmac::<Sha1>(password.as_bytes(), salt, PBKDF2_ITER, &mut out);
-    out
+/// Derives the master key with PBKDF2-HMAC-SHA1 from a passphrase: the password, or on macOS
+/// 26.4 and later the output of [`mix_entropy`].
+pub(crate) fn derive_master_key(passphrase: &[u8], salt: &[u8]) -> Zeroizing<Key> {
+    let mut key = Zeroizing::new([0; KEY_LEN]);
+    pbkdf2::pbkdf2_hmac::<Sha1>(passphrase, salt, PBKDF2_ITERATIONS, key.as_mut_slice());
+    key
+}
+
+/// Folds the entropy into the password the way macOS 26.4 and later do before PBKDF2: the
+/// entropy is the HMAC-SHA256 key and the password is the message, as in an HKDF extract step.
+pub(crate) fn mix_entropy(entropy: &[u8], password: &[u8]) -> Result<Zeroizing<[u8; 32]>, Error> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(entropy)
+        .map_err(|_| Error::invalid_entropy("entropy is not a usable HMAC key"))?;
+    mac.update(password);
+    Ok(Zeroizing::new(mac.finalize().into_bytes().into()))
 }
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::unwrap_used,
-        clippy::panic,
-        reason = "test code uses direct unwrap and panic assertions"
-    )]
+    #![expect(clippy::unwrap_used, reason = "tests assert on known vectors")]
 
     use cbc::Encryptor;
     use cbc::cipher::BlockModeEncrypt;
-    use cbc::cipher::block_padding::Pkcs7 as Pkcs7Pad;
+    use cbc::cipher::block_padding::Pkcs7;
 
     use super::*;
 
-    type TripleDesCbcEnc = Encryptor<TdesEde3>;
-
-    /// RFC 6070 PBKDF2-HMAC-SHA1 test vector #1 — sanity check on the
-    /// `pbkdf2 + sha1` crate combination underlying [`generate_master_key`].
-    #[test]
-    fn pbkdf2_hmac_sha1_rfc6070_vector_1() {
-        let mut out = [0_u8; 20];
-        pbkdf2::pbkdf2_hmac::<Sha1>(b"password", b"salt", 1, &mut out);
-        assert_eq!(hex::encode(out), "0c60c80f961f0e71f3a9b524af6012062fe037a6");
+    fn encrypt(key: &Key, iv: &[u8; IV_LEN], plain: &[u8]) -> Vec<u8> {
+        Encryptor::<TdesEde3>::new(key.into(), iv.into()).encrypt_padded_vec::<Pkcs7>(plain)
     }
 
-    /// RFC 6070 PBKDF2-HMAC-SHA1 test vector #2.
     #[test]
-    fn pbkdf2_hmac_sha1_rfc6070_vector_2() {
+    fn pbkdf2_hmac_sha1_rfc6070() {
         let mut out = [0_u8; 20];
         pbkdf2::pbkdf2_hmac::<Sha1>(b"password", b"salt", 2, &mut out);
         assert_eq!(hex::encode(out), "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957");
     }
 
-    /// End-to-end known vector for [`generate_master_key`] extracted from
-    /// `tests/data/test.keychain-db`. If this passes, the entire crypto
-    /// chain is wired correctly and matches the Go reference implementation
-    /// bit-for-bit.
     #[test]
-    fn generate_master_key_keychainbreaker_test_vector() {
+    fn master_key_of_the_fixture() {
         let salt = hex::decode("fc143c45cce245f3e54fbb39141a894e2870dd85").unwrap();
-        let key = generate_master_key("keychainbreaker-test", &salt);
         assert_eq!(
-            hex::encode(key),
+            hex::encode(derive_master_key(b"keychainbreaker-test", &salt)),
             "4557eb716bbf20200945109cf3b884af9aca72e890e47c07"
         );
     }
 
-    /// 3DES-CBC encrypt-then-decrypt round-trip with hand-crafted inputs.
+    // A known answer computed independently (Python hashlib) for the macOS 26.4 derivation.
     #[test]
-    fn kc_decrypt_round_trip() {
-        let key = [0xAB_u8; KEY_LENGTH];
-        let iv = [0x12_u8; BLOCK_SIZE];
-        let plaintext: &[u8] = b"keychainbreaker test plaintext";
-
-        // Encrypt with the same crate pair, padding to next block boundary.
-        let mut buf = vec![0_u8; plaintext.len() + BLOCK_SIZE];
-        buf[..plaintext.len()].copy_from_slice(plaintext);
-        let ct = TripleDesCbcEnc::new_from_slices(&key, &iv)
-            .unwrap()
-            .encrypt_padded::<Pkcs7Pad>(&mut buf, plaintext.len())
-            .unwrap();
-        let ciphertext = ct.to_vec();
-
-        let recovered = kc_decrypt(&key, &iv, &ciphertext).unwrap();
-        assert_eq!(recovered, plaintext);
+    fn entropy_derivation_known_answer() {
+        let entropy: [u8; 32] = core::array::from_fn(|index| u8::try_from(index).unwrap());
+        let salt: [u8; 20] = core::array::from_fn(|index| u8::try_from(index).unwrap());
+        let passphrase = mix_entropy(&entropy, b"keychainbreaker-test").unwrap();
+        assert_eq!(
+            hex::encode(derive_master_key(passphrase.as_slice(), &salt)),
+            "1a2f1bb88ccae9b1e61567cefd567b0c14517c7a6e4cc987"
+        );
     }
 
     #[test]
-    fn kc_decrypt_rejects_short_inputs() {
-        let key = [0_u8; KEY_LENGTH];
-        let iv = [0_u8; BLOCK_SIZE];
-        assert!(kc_decrypt(&key, &iv, &[]).is_err());
-        assert!(kc_decrypt(&key, &iv, &[0_u8; 7]).is_err());
-        assert!(kc_decrypt(&[0_u8; 16], &iv, &[0_u8; 8]).is_err());
-        assert!(kc_decrypt(&key, &[0_u8; 4], &[0_u8; 8]).is_err());
+    fn cbc_round_trip() {
+        let key = [0xAB; KEY_LEN];
+        let iv = [0x12; IV_LEN];
+        let plain = b"keychainbreaker test plaintext";
+        assert_eq!(
+            decrypt_cbc(&key, &iv, &encrypt(&key, &iv, plain)).unwrap(),
+            plain
+        );
+        assert_eq!(
+            decrypt_cbc(&key, &iv, &encrypt(&key, &iv, b"")).unwrap(),
+            b""
+        );
     }
 
     #[test]
-    fn kc_decrypt_rejects_bad_padding() {
-        // Ciphertext of valid length but containing random bytes won't
-        // decrypt to a valid PKCS#7 trailer.
-        let key = [0_u8; KEY_LENGTH];
-        let iv = [0_u8; BLOCK_SIZE];
-        let bogus = [0xFF_u8; 16];
-        assert!(matches!(
-            kc_decrypt(&key, &iv, &bogus),
-            Err(Error::Cipher(_))
-        ));
+    fn cbc_rejects_bad_input() {
+        let key = [0; KEY_LEN];
+        let iv = [0; IV_LEN];
+        assert_eq!(
+            decrypt_cbc(&key, &iv, &[]).unwrap_err(),
+            "ciphertext is empty".into()
+        );
+        assert_eq!(
+            decrypt_cbc(&key, &iv, &[0; 7]).unwrap_err(),
+            "ciphertext not aligned to block size".into()
+        );
+
+        let mut bad_value = [0xAA; 8];
+        bad_value[7] = 9;
+        let ciphertext = Encryptor::<TdesEde3>::new((&key).into(), (&iv).into())
+            .encrypt_padded_vec::<NoPadding>(&bad_value);
+        assert_eq!(
+            decrypt_cbc(&key, &iv, &ciphertext).unwrap_err(),
+            "invalid padding value 9".into()
+        );
+
+        let mut bad_bytes = [0x02; 8];
+        bad_bytes[6] = 0x03;
+        let ciphertext = Encryptor::<TdesEde3>::new((&key).into(), (&iv).into())
+            .encrypt_padded_vec::<NoPadding>(&bad_bytes);
+        assert_eq!(
+            decrypt_cbc(&key, &iv, &ciphertext).unwrap_err(),
+            "padding verification failed".into()
+        );
+    }
+
+    /// Wraps `key` the way Apple does, so `unwrap_key` must return it.
+    fn wrap(db_key: &Key, iv: &[u8; IV_LEN], unwrapped: &[u8]) -> Vec<u8> {
+        let mut stage2 = encrypt(db_key, iv, unwrapped);
+        stage2.reverse();
+        encrypt(db_key, &CMS_WRAP_IV, &stage2)
     }
 
     #[test]
-    fn magic_cms_iv_is_constant() {
-        // Sanity check the constant matches Apple's published value.
-        assert_eq!(MAGIC_CMS_IV.len(), BLOCK_SIZE);
-        assert_eq!(MAGIC_CMS_IV[0], 0x4a);
-        assert_eq!(MAGIC_CMS_IV[7], 0x05);
+    fn key_unwrap_round_trip() {
+        let db_key = [0xAB; KEY_LEN];
+        let iv = [0x12; IV_LEN];
+        let mut unwrapped = vec![0xEE; 4];
+        unwrapped.extend_from_slice(&[0x55; KEY_LEN]);
+        assert_eq!(
+            unwrap_key(&wrap(&db_key, &iv, &unwrapped), &iv, &db_key).unwrap(),
+            [0x55; KEY_LEN]
+        );
+
+        let error = unwrap_key(&wrap(&db_key, &iv, &[0x55; KEY_LEN]), &iv, &db_key).unwrap_err();
+        assert_eq!(
+            error,
+            "invalid unwrapped key length: got 20, want 24".into()
+        );
     }
 
-    /// Stage 2 of [`keyblob_decrypt`] must yield exactly 28 bytes (4-byte
-    /// header + 24-byte key). This crafts a blob whose stage-2 plaintext is
-    /// 24 bytes and asserts the strict length check rejects it.
     #[test]
-    fn keyblob_decrypt_rejects_unwrapped_key_with_wrong_length() {
-        let db_key = [0xAB_u8; KEY_LENGTH];
-        let iv = [0x12_u8; BLOCK_SIZE];
-
-        let stage2_plain = [0x55_u8; 24];
-        let mut s2_buf = [0_u8; 32];
-        s2_buf[..24].copy_from_slice(&stage2_plain);
-        let stage2_ct = TripleDesCbcEnc::new_from_slices(&db_key, &iv)
-            .unwrap()
-            .encrypt_padded::<Pkcs7Pad>(&mut s2_buf, 24)
-            .unwrap()
-            .to_vec();
-        assert_eq!(stage2_ct.len(), 32);
-
-        let mut stage1_plain = [0_u8; 32];
-        for (i, byte) in stage2_ct.iter().enumerate() {
-            stage1_plain[31 - i] = *byte;
-        }
-        let mut s1_buf = [0_u8; 40];
-        s1_buf[..32].copy_from_slice(&stage1_plain);
-        let blob = TripleDesCbcEnc::new_from_slices(&db_key, &MAGIC_CMS_IV)
-            .unwrap()
-            .encrypt_padded::<Pkcs7Pad>(&mut s1_buf, 32)
-            .unwrap()
-            .to_vec();
-
-        let err = keyblob_decrypt(&blob, &iv, &db_key).unwrap_err();
-        match err {
-            Error::ParseFailed(msg) => {
-                assert!(
-                    msg.contains("invalid unwrapped key length"),
-                    "unexpected message: {msg}"
-                );
-            }
-            other => panic!("expected ParseFailed, got {other:?}"),
-        }
+    fn private_key_unwrap_round_trip() {
+        let db_key = [0xAB; KEY_LEN];
+        let iv = [0x12; IV_LEN];
+        let key = b"0123456789ab-pkcs8-data-of-any-length";
+        assert_eq!(
+            unwrap_private_key(&wrap(&db_key, &iv, key), &iv, &db_key).unwrap(),
+            key
+        );
     }
 }

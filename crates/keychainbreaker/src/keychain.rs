@@ -1,371 +1,247 @@
-//! The public [`Keychain`] type and the record-extraction methods.
-//!
-//! Construct a `Keychain` via [`Keychain::open_default`],
-//! [`Keychain::open_file`], [`Keychain::open_bytes`], or
-//! [`Keychain::builder`] (all live in `open.rs`). Unlock it with
-//! [`Keychain::unlock`] / [`Keychain::try_unlock`] (`unlock.rs`), then
-//! call the extraction methods here to walk records.
+//! The [`Keychain`] type, and opening and parsing a keychain file.
+
+mod records;
+mod unlock;
 
 use std::collections::HashMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 
-use crate::crypto::{kc_decrypt, private_key_decrypt};
-use crate::error::{Error, Result};
-use crate::logger::Logger;
-use crate::parse::{
-    DbBlob, KEY_BLOB_LEN, KEY_BLOB_MAGIC, SECURE_STORAGE_GROUP, TableHeader, parse_key_blob,
-    parse_ssgp,
-};
-use crate::record::{Record, parse_record};
-use crate::schema::DbSchema;
-use crate::tables;
-use crate::types::{Certificate, GenericPassword, InternetPassword, PrivateKey};
+pub use self::unlock::MASTER_KEY_LEN;
+use self::unlock::Secrets;
+use crate::entropy;
+use crate::error::{Error, Reason, Result};
+use crate::parse::{DbBlob, FileHeader, METADATA_DB_BLOB_OFFSET, Record, Table, TableId};
+use crate::schema::{self, TableSchema};
 
-/// First 12 bytes of a decrypted private-key payload hold its name.
-pub(crate) const PRIVATE_KEY_NAME_LEN: usize = 12;
-
-/// Index entry size in the key list: 4-byte SSGP magic + 16-byte label.
-pub(crate) const KEY_LIST_INDEX_LEN: usize = 20;
-
-/// Per-record decryption keys, indexed by SSGP magic + label.
-pub(crate) type KeyList = HashMap<Vec<u8>, Vec<u8>>;
-
-/// Unlock state of a [`Keychain`].
-pub(crate) enum State {
-    /// No unlock attempted, or a strict [`Keychain::unlock`] failed.
-    Locked,
-    /// Metadata-only extraction is permitted; no database key is available.
-    Partial,
-    /// Fully unlocked: the database key and per-record key list are resident.
-    Unlocked { db_key: Vec<u8>, key_list: KeyList },
-}
-
-/// A parsed (and possibly unlocked) macOS keychain database.
+/// A parsed keychain.
 ///
-/// `Keychain` owns the file bytes, the parsed table catalogue, the discovered
-/// schema, and its unlock state. Extraction methods take `&self` because
-/// every state mutation happens during [`Keychain::unlock`] /
-/// [`Keychain::try_unlock`].
+/// It starts locked: record metadata, certificates and [`Keychain::password_hash`] are available
+/// at once, passwords and private keys after [`Keychain::unlock_with_password`],
+/// [`Keychain::unlock_with_entropy`] or [`Keychain::unlock_with_key`]. A `Keychain` is `Send` and
+/// `Sync`, so threads can read records from a shared reference. The keys an unlock recovers are
+/// wiped from memory when the keychain is dropped.
 pub struct Keychain {
-    pub(crate) buf: Vec<u8>,
-    pub(crate) schema: DbSchema,
-    pub(crate) tables_map: HashMap<u32, TableHeader>,
-    pub(crate) db_blob: DbBlob,
-    pub(crate) blob_base_addr: usize,
-    pub(crate) state: State,
-    pub(crate) logger: Box<dyn Logger>,
+    buf: Vec<u8>,
+    tables: HashMap<TableId, Table>,
+    schemas: HashMap<TableId, TableSchema>,
+    db_blob: DbBlob,
+    db_blob_offset: usize,
+    secrets: Option<Secrets>,
 }
 
 impl fmt::Debug for Keychain {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Keychain")
-            .field("unlocked", &self.unlocked())
-            .field("partial", &matches!(self.state, State::Partial))
-            .field("tables", &self.tables_map.len())
-            .field("buf_len", &self.buf.len())
+            .field("len", &self.buf.len())
+            .field("tables", &self.tables.len())
+            .field("unlocked", &self.is_unlocked())
             .finish_non_exhaustive()
     }
 }
 
 impl Keychain {
-    pub(crate) fn new_locked(
-        buf: Vec<u8>,
-        schema: DbSchema,
-        tables_map: HashMap<u32, TableHeader>,
-        db_blob: DbBlob,
-        blob_base_addr: usize,
-        logger: Box<dyn Logger>,
-    ) -> Self {
-        Self {
+    /// Reads and parses the keychain file at `path`.
+    ///
+    /// ```
+    /// use keychainbreaker::Keychain;
+    ///
+    /// let mut keychain = Keychain::open("tests/data/test.keychain-db")?;
+    /// keychain.unlock_with_password("keychainbreaker-test")?;
+    /// for item in keychain.generic_passwords()? {
+    ///     let service = item.service.as_deref().unwrap_or_default();
+    ///     let password = item.password.as_deref().unwrap_or_default();
+    ///     println!("{service} {}", String::from_utf8_lossy(password));
+    /// }
+    /// # Ok::<(), keychainbreaker::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when the file cannot be read, otherwise as [`Keychain::from_bytes`].
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let bytes = std::fs::read(path).map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_bytes(bytes)
+    }
+
+    /// Parses a keychain held in memory. A slice is copied; a `Vec` is taken over.
+    ///
+    /// ```
+    /// use keychainbreaker::Keychain;
+    ///
+    /// let bytes = std::fs::read("tests/data/test.keychain-db").unwrap();
+    /// let keychain = Keychain::from_bytes(bytes)?;
+    /// assert!(!keychain.is_unlocked());
+    /// # Ok::<(), keychainbreaker::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSignature`] when the data is not a keychain, [`Error::ParseFailed`] when
+    /// its structure is malformed.
+    pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Result<Self> {
+        let buf = bytes.into();
+        let header = FileHeader::parse(&buf)?;
+        if !header.is_keychain() {
+            return Err(Error::InvalidSignature);
+        }
+        let mut tables = HashMap::new();
+        for offset in header.table_offsets(&buf)? {
+            match Table::parse(&buf, offset) {
+                Ok(table) => {
+                    let _ = tables.entry(table.id).or_insert(table);
+                }
+                Err(error) => log::debug!(offset, error:%; "table skipped"),
+            }
+        }
+        let schemas = schema::discover(&buf, &tables)?;
+
+        let metadata = tables
+            .get(&TableId::METADATA)
+            .ok_or_else(|| Reason::from("metadata table not found"))?;
+        let db_blob_offset = metadata.offset.saturating_add(METADATA_DB_BLOB_OFFSET);
+        let db_blob = DbBlob::parse(&buf, db_blob_offset)?;
+        let keychain = Self {
             buf,
-            schema,
-            tables_map,
+            tables,
+            schemas,
             db_blob,
-            blob_base_addr,
-            state: State::Locked,
-            logger,
-        }
+            db_blob_offset,
+            secrets: None,
+        };
+        keychain.log_layout(&header);
+        Ok(keychain)
     }
 
-    /// Return all generic-password records.
+    /// The login keychain of the current user, `~/Library/Keychains/login.keychain-db`, or `None`
+    /// when the home directory is unknown.
+    pub fn default_path() -> Option<PathBuf> {
+        std::env::home_dir()
+            .filter(|home| !home.as_os_str().is_empty())
+            .map(|home| {
+                home.join("Library")
+                    .join("Keychains")
+                    .join("login.keychain-db")
+            })
+    }
+
+    fn log_layout(&self, header: &FileHeader) {
+        if !log::log_enabled!(log::Level::Debug) {
+            return;
+        }
+        let mut tables: Vec<&Table> = self.tables.values().collect();
+        tables.sort_unstable_by_key(|table| table.id);
+        for table in tables {
+            log::debug!(
+                name:% = table.id,
+                id:% = hex32(table.id.0),
+                records = table.record_offsets.len();
+                "table"
+            );
+        }
+        log::debug!(
+            version:% = hex32(header.version),
+            tables = self.tables.len(),
+            blob_version:% = hex32(self.db_blob.version),
+            salt_len = self.db_blob.salt.len();
+            "parsed keychain"
+        );
+    }
+
+    /// The records of a table, read through its schema, or `None` when the keychain has no such
+    /// table.
+    fn table_records(
+        &self,
+        id: TableId,
+    ) -> Result<Option<impl ExactSizeIterator<Item = Result<Record<'_>, Reason>>>, Reason> {
+        let Some(table) = self.tables.get(&id) else {
+            return Ok(None);
+        };
+        let schema = self
+            .schemas
+            .get(&id)
+            .ok_or_else(|| format!("no schema for table {id}"))?;
+        Ok(Some(table.records(&self.buf, schema)))
+    }
+
+    /// The wrapped database key that follows the database blob header.
+    fn encrypted_db_key(&self) -> Result<&[u8]> {
+        let blob = self.buf.get(self.db_blob_offset..).unwrap_or_default();
+        Ok(self.db_blob.ciphertext(blob)?)
+    }
+
+    /// The keychain password hash for offline cracking, `$keychain$*<salt>*<iv>*<ciphertext>` in
+    /// hex, the form hashcat (mode 23100) and John the Ripper accept. It needs no unlock.
     ///
-    /// Returns [`Error::Locked`] if the keychain has not been unlocked
-    /// (or partially unlocked via [`Keychain::try_unlock`]). When
-    /// `try_unlock` was used and per-record decryption fails, metadata
-    /// fields are still populated and `password` is `None`.
-    pub fn generic_passwords(&self) -> Result<Vec<GenericPassword>> {
-        let records = self.iterate_records(tables::TABLE_GENERIC_PASSWORD)?;
-        let mut out = Vec::with_capacity(records.len());
-        let mut decrypted = 0_usize;
-        let mut failed = 0_usize;
-        for rec in &records {
-            let result = self.decrypt_blob(rec);
-            if result.is_ok() {
-                decrypted += 1;
-            } else {
-                failed += 1;
-            }
-            let password = result.ok();
-            out.push(GenericPassword {
-                service: rec.read_string_attr(tables::ATTR_SERVICE_NAME),
-                account: rec.read_string_attr(tables::ATTR_ACCOUNT_NAME),
-                password,
-                description: rec.read_string_attr(tables::ATTR_DESCRIPTION),
-                comment: rec.read_string_attr(tables::ATTR_COMMENT),
-                creator: rec.read_fourcc_attr(tables::ATTR_CREATOR),
-                type_: rec.read_fourcc_attr(tables::ATTR_TYPE),
-                print_name: rec.read_string_attr(tables::ATTR_PRINT_NAME),
-                alias: rec.read_string_attr(tables::ATTR_ALIAS),
-                created: rec.read_time_attr(tables::ATTR_CREATED),
-                modified: rec.read_time_attr(tables::ATTR_MODIFIED),
-            });
-        }
-        self.logger.debug(
-            "GenericPasswords extracted",
-            &[
-                ("total", &out.len()),
-                ("decrypted", &decrypted),
-                ("failed", &failed),
-            ],
-        );
-        Ok(out)
-    }
-
-    /// Return all internet-password records. Semantics match
-    /// [`Keychain::generic_passwords`].
-    pub fn internet_passwords(&self) -> Result<Vec<InternetPassword>> {
-        let records = self.iterate_records(tables::TABLE_INTERNET_PASSWORD)?;
-        let mut out = Vec::with_capacity(records.len());
-        let mut decrypted = 0_usize;
-        let mut failed = 0_usize;
-        for rec in &records {
-            let result = self.decrypt_blob(rec);
-            if result.is_ok() {
-                decrypted += 1;
-            } else {
-                failed += 1;
-            }
-            let password = result.ok();
-            out.push(InternetPassword {
-                server: rec.read_string_attr(tables::ATTR_SERVER),
-                account: rec.read_string_attr(tables::ATTR_ACCOUNT_NAME),
-                password,
-                security_domain: rec.read_string_attr(tables::ATTR_SECURITY_DOMAIN),
-                protocol: rec.read_fourcc_attr(tables::ATTR_PROTOCOL),
-                auth_type: rec.read_fourcc_attr(tables::ATTR_AUTH_TYPE),
-                port: rec.read_u32_attr(tables::ATTR_PORT),
-                path: rec.read_string_attr(tables::ATTR_PATH),
-                description: rec.read_string_attr(tables::ATTR_DESCRIPTION),
-                comment: rec.read_string_attr(tables::ATTR_COMMENT),
-                creator: rec.read_fourcc_attr(tables::ATTR_CREATOR),
-                type_: rec.read_fourcc_attr(tables::ATTR_TYPE),
-                print_name: rec.read_string_attr(tables::ATTR_PRINT_NAME),
-                alias: rec.read_string_attr(tables::ATTR_ALIAS),
-                created: rec.read_time_attr(tables::ATTR_CREATED),
-                modified: rec.read_time_attr(tables::ATTR_MODIFIED),
-            });
-        }
-        self.logger.debug(
-            "InternetPasswords extracted",
-            &[
-                ("total", &out.len()),
-                ("decrypted", &decrypted),
-                ("failed", &failed),
-            ],
-        );
-        Ok(out)
-    }
-
-    /// Return all private-key records.
+    /// Only a keychain whose master key derives from the password alone yields to cracking: the
+    /// login keychain of macOS 26.4 and later also mixes in its entropy file (see
+    /// [`Keychain::entropy_path`]), so no password recovers its hash.
     ///
-    /// Under `try_unlock`, records whose payload fails to decrypt are
-    /// still returned with metadata populated but `name` empty and
-    /// `data` empty.
-    pub fn private_keys(&self) -> Result<Vec<PrivateKey>> {
-        let records = self.iterate_records(tables::TABLE_PRIVATE_KEY)?;
-        let mut out = Vec::new();
-        let mut decrypted = 0_usize;
-        let mut failed = 0_usize;
-        for rec in &records {
-            match self.decrypt_private_key(rec) {
-                Ok(pk) => {
-                    decrypted += 1;
-                    out.push(pk);
-                }
-                Err(_) if matches!(self.state, State::Partial) => {
-                    failed += 1;
-                    out.push(PrivateKey {
-                        print_name: rec.read_string_attr(tables::ATTR_PRINT_NAME),
-                        label: rec.read_string_attr(tables::ATTR_LABEL),
-                        key_class: rec.read_u32_attr(tables::ATTR_KEY_CLASS),
-                        key_type: rec.read_u32_attr(tables::ATTR_KEY_TYPE),
-                        key_size: rec.read_u32_attr(tables::ATTR_KEY_SIZE_IN_BITS),
-                        ..PrivateKey::default()
-                    });
-                }
-                Err(_) => {
-                    failed += 1;
-                }
-            }
-        }
-        self.logger.debug(
-            "PrivateKeys extracted",
-            &[
-                ("total", &out.len()),
-                ("decrypted", &decrypted),
-                ("failed", &failed),
-            ],
-        );
-        Ok(out)
-    }
-
-    /// Return all X.509 certificate records. Certificates are not
-    /// encrypted at rest, so they are fully populated regardless of
-    /// unlock state (subject to the `Locked` guard).
-    pub fn certificates(&self) -> Result<Vec<Certificate>> {
-        let records = self.iterate_records(tables::TABLE_X509_CERTIFICATE)?;
-        let mut out = Vec::with_capacity(records.len());
-        for rec in &records {
-            out.push(Certificate {
-                data: rec.blob_data.to_vec(),
-                type_: rec.read_u32_attr(tables::ATTR_CERT_TYPE),
-                encoding: rec.read_u32_attr(tables::ATTR_CERT_ENCODING),
-                print_name: rec.read_string_attr(tables::ATTR_CERT_LABEL),
-                subject: rec.read_blob_attr(tables::ATTR_SUBJECT),
-                issuer: rec.read_blob_attr(tables::ATTR_ISSUER),
-                serial: rec.read_blob_attr(tables::ATTR_SERIAL),
-            });
-        }
-        Ok(out)
-    }
-
-    /// Export the keychain password hash in
-    /// `$keychain$*<salt_hex>*<iv_hex>*<ciphertext_hex>` format
-    /// (compatible with hashcat mode 23100 and John the Ripper).
-    /// Does not require unlock.
+    /// ```
+    /// # use keychainbreaker::Keychain;
+    /// let keychain = Keychain::open("tests/data/test.keychain-db")?;
+    /// assert!(keychain.password_hash()?.starts_with("$keychain$*fc143c45"));
+    /// # Ok::<(), keychainbreaker::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ParseFailed`] when the encrypted database key lies outside the file.
     pub fn password_hash(&self) -> Result<String> {
-        let start = self
-            .blob_base_addr
-            .saturating_add(self.db_blob.start_crypto_blob as usize);
-        let end = self
-            .blob_base_addr
-            .saturating_add(self.db_blob.total_length as usize);
-        if start >= end || end > self.buf.len() {
-            return Err(Error::ParseFailed("encrypted db key bounds invalid".into()));
-        }
-        let cipher = self
-            .buf
-            .get(start..end)
-            .ok_or_else(|| Error::ParseFailed("encrypted db key slice out of bounds".into()))?;
+        let encrypted = self.encrypted_db_key()?;
         Ok(format!(
             "$keychain$*{}*{}*{}",
             hex::encode(self.db_blob.salt),
             hex::encode(self.db_blob.iv),
-            hex::encode(cipher),
+            hex::encode(encrypted)
         ))
     }
 
-    fn iterate_records(&self, table_id: u32) -> Result<Vec<Record<'_>>> {
-        if matches!(self.state, State::Locked) {
-            return Err(Error::Locked);
-        }
-        let Some(table) = self.tables_map.get(&table_id) else {
-            return Ok(Vec::new());
-        };
-        let Some(schema) = self.schema.for_table(table_id) else {
-            return Err(Error::ParseFailed(format!(
-                "no schema for table 0x{table_id:08X}"
-            )));
-        };
-
-        let mut records = Vec::with_capacity(table.record_offsets.len());
-        let mut skipped = 0_usize;
-        for rec_offset in &table.record_offsets {
-            let abs_offset = table.base_offset.saturating_add(*rec_offset as usize);
-            match parse_record(&self.buf, abs_offset, schema) {
-                Ok(rec) => records.push(rec),
-                Err(_) => skipped += 1,
-            }
-        }
-        if skipped > 0 {
-            let table_name = tables::table_id_name(table_id);
-            let total = table.record_offsets.len();
-            self.logger.warn(
-                "records skipped during parse",
-                &[
-                    ("table", &table_name),
-                    ("skipped", &skipped),
-                    ("total", &total),
-                ],
-            );
-        }
-        Ok(records)
+    /// The conventional location of this keychain's entropy file, `/var/db/SystemKeys/<SALT>`,
+    /// where macOS 26.4 and later store the secret that [`Keychain::unlock_with_entropy`] needs,
+    /// one file per keychain. The name is the salt in uppercase hex, the value
+    /// `security show-keychain-info -s` prints.
+    ///
+    /// The directory is readable only by root and only while System Integrity Protection is
+    /// disabled. Apple's Technical Note TN3137 says the name, location and format are not an API
+    /// and may change.
+    ///
+    /// ```
+    /// # use keychainbreaker::Keychain;
+    /// let keychain = Keychain::open("tests/data/test.keychain-db")?;
+    /// assert_eq!(
+    ///     keychain.entropy_path().to_str(),
+    ///     Some("/var/db/SystemKeys/FC143C45CCE245F3E54FBB39141A894E2870DD85"),
+    /// );
+    /// # Ok::<(), keychainbreaker::Error>(())
+    /// ```
+    pub fn entropy_path(&self) -> PathBuf {
+        entropy::path_for(&self.db_blob.salt)
     }
+}
 
-    fn decrypt_blob(&self, rec: &Record<'_>) -> Result<Vec<u8>> {
-        let State::Unlocked { key_list, .. } = &self.state else {
-            return Err(Error::Locked);
-        };
-        let block = parse_ssgp(rec.blob_data)?;
-        if &block.magic != SECURE_STORAGE_GROUP {
-            return Err(Error::ParseFailed(format!(
-                "invalid SSGP magic: {:?}",
-                block.magic
-            )));
-        }
-        if block.encrypted_password.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut index = Vec::with_capacity(block.magic.len() + block.label.len());
-        index.extend_from_slice(&block.magic);
-        index.extend_from_slice(&block.label);
-        let key = key_list
-            .get(&index)
-            .ok_or_else(|| Error::ParseFailed("no matching key for SSGP label".into()))?;
-        kc_decrypt(key, &block.iv, block.encrypted_password)
-    }
+impl TryFrom<Vec<u8>> for Keychain {
+    type Error = Error;
 
-    fn decrypt_private_key(&self, rec: &Record<'_>) -> Result<PrivateKey> {
-        let State::Unlocked { db_key, .. } = &self.state else {
-            return Err(Error::Locked);
-        };
-        let data = rec.raw_payload;
-        if data.len() < KEY_BLOB_LEN {
-            return Err(Error::ParseFailed("private key blob too small".into()));
-        }
-        let blob = parse_key_blob(
-            data.get(..KEY_BLOB_LEN)
-                .ok_or_else(|| Error::ParseFailed("key blob slice out of bounds".into()))?,
-        )?;
-        if blob.magic != KEY_BLOB_MAGIC {
-            return Err(Error::ParseFailed(format!(
-                "unexpected keyblob magic: 0x{:08x}",
-                blob.magic
-            )));
-        }
-        let cipher_start = blob.start_crypto_blob as usize;
-        let cipher_end = blob.total_length as usize;
-        if cipher_end > data.len() || cipher_start >= cipher_end {
-            return Err(Error::ParseFailed("invalid cipher bounds".into()));
-        }
-        let ciphertext = data
-            .get(cipher_start..cipher_end)
-            .ok_or_else(|| Error::ParseFailed("cipher slice out of bounds".into()))?;
-        let plain = private_key_decrypt(ciphertext, &blob.iv, db_key)?;
-        let (name, key_data) = if plain.len() > PRIVATE_KEY_NAME_LEN {
-            let (head, tail) = plain.split_at(PRIVATE_KEY_NAME_LEN);
-            (String::from_utf8_lossy(head).into_owned(), tail.to_vec())
-        } else {
-            (String::new(), plain)
-        };
-        Ok(PrivateKey {
-            name,
-            data: key_data,
-            print_name: rec.read_string_attr(tables::ATTR_PRINT_NAME),
-            label: rec.read_string_attr(tables::ATTR_LABEL),
-            key_class: rec.read_u32_attr(tables::ATTR_KEY_CLASS),
-            key_type: rec.read_u32_attr(tables::ATTR_KEY_TYPE),
-            key_size: rec.read_u32_attr(tables::ATTR_KEY_SIZE_IN_BITS),
-        })
+    /// Parses a keychain, as [`Keychain::from_bytes`] does.
+    fn try_from(bytes: Vec<u8>) -> Result<Self> {
+        Self::from_bytes(bytes)
     }
+}
+
+impl TryFrom<&[u8]> for Keychain {
+    type Error = Error;
+
+    /// Parses a copy of a keychain, as [`Keychain::from_bytes`] does.
+    fn try_from(bytes: &[u8]) -> Result<Self> {
+        Self::from_bytes(bytes)
+    }
+}
+
+fn hex32(value: u32) -> impl fmt::Display {
+    fmt::from_fn(move |f| write!(f, "0x{value:08X}"))
 }

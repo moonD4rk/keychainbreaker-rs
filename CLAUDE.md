@@ -9,7 +9,7 @@ Rust port of the Go library `github.com/moond4rk/keychainbreaker`. Cargo workspa
 - `crates/keychainbreaker/` — library. No CLI dependencies.
 - `crates/keychainbreaker-cli/` — `keychainbreaker` binary.
 
-Both crates are edition 2024, MSRV 1.88 (the floor `time` imposes today).
+Both crates are edition 2024, MSRV 1.100: the latest stable, so the newest syntax and std APIs are fair game.
 
 ## Development Workflow
 
@@ -17,7 +17,7 @@ Both crates are edition 2024, MSRV 1.88 (the floor `time` imposes today).
 cargo +nightly fmt --all                                             # format (nightly-only rustfmt options)
 cargo clippy --workspace --all-targets --all-features -- -D warnings  # lint
 cargo test  --workspace --all-features                                # test
-cargo build -p keychainbreaker --no-default-features                  # verify serde gate
+cargo build -p keychainbreaker --no-default-features                  # library alone (a required CI check)
 cargo deny check                                                      # supply-chain
 ```
 

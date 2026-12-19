@@ -59,16 +59,14 @@ jobs:
       - run: cargo build -p keychainbreaker --no-default-features
 
   msrv:
-    name: MSRV (1.88)
+    name: MSRV (1.100)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.88
+      - uses: dtolnay/rust-toolchain@1.100
       - uses: Swatinem/rust-cache@v2
       - name: Build workspace on MSRV
         run: cargo build --workspace
-      - name: Build library on MSRV, no default features
-        run: cargo build -p keychainbreaker --no-default-features
 
   deny:
     name: cargo deny

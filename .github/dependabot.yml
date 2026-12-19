@@ -15,9 +15,9 @@ updates:
         patterns:
           - des
           - cbc
-          - cipher
           - hmac
           - sha1
+          - sha2
           - pbkdf2
       time-stack:
         patterns:
@@ -33,7 +33,6 @@ updates:
           - clap_*
           - anyhow
           - rpassword
-          - dirs
 
   - package-ecosystem: github-actions
     directory: /

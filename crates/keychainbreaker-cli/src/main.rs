@@ -1,23 +1,52 @@
-//! `keychainbreaker` command-line tool.
+//! The `keychainbreaker` command: extracts passwords, private keys and certificates from macOS
+//! Keychain files.
 
-#![expect(
-    clippy::print_stdout,
-    clippy::print_stderr,
-    reason = "a CLI binary legitimately writes to stdout/stderr"
-)]
+/// Writes to stderr like `eprint!`, but drops a failed write instead of panicking.
+macro_rules! stderr {
+    ($($arg:tt)*) => {{
+        use ::std::io::Write as _;
+        write!(::std::io::stderr(), $($arg)*).unwrap_or_default();
+    }};
+}
+
+/// Writes a line to stderr like `eprintln!`, but drops a failed write instead of panicking.
+macro_rules! stderrln {
+    ($($arg:tt)*) => {{
+        use ::std::io::Write as _;
+        writeln!(::std::io::stderr(), $($arg)*).unwrap_or_default();
+    }};
+}
 
 mod cli;
-mod commands;
+mod dump;
+mod hash;
+mod json;
+mod keychain;
 mod logger;
-mod output;
+mod records;
+mod version;
 
-use clap::Parser;
+use std::process::ExitCode;
 
-fn main() -> anyhow::Result<()> {
-    let parsed = cli::Cli::parse();
-    match parsed.command {
-        cli::Command::Dump => commands::dump::run(&parsed.global),
-        cli::Command::Hash => commands::hash::run(&parsed.global),
-        cli::Command::Version => commands::version::run(),
+use clap::Parser as _;
+
+use crate::cli::{Cli, Command};
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    if cli.verbose {
+        logger::enable();
+    }
+    let result = match &cli.command {
+        Command::Dump(args) => dump::run(args),
+        Command::Hash(args) => hash::run(args),
+        Command::Version => version::run(),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            stderrln!("Error: {error:#}");
+            ExitCode::FAILURE
+        }
     }
 }

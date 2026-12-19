@@ -1,275 +1,356 @@
-//! Binary readers for the keychain file format.
-//!
-//! Direct port of `parse.go` in the Go reference. Every reader validates
-//! its slice up front and returns [`Error::ParseFailed`] with a short
-//! context-tagged message on any out-of-range read, matching the
-//! `errors.New("file too small for header")`-style strings the Go code
-//! uses.
+//! Binary structures of the keychain file. Every read is bounds-checked.
 
-use crate::error::{Error, Result};
+use std::fmt::{self, Write as _};
 
-/// Fixed-format byte lengths (`headerSize` and friends in `parse.go`).
-pub(crate) const HEADER_SIZE: usize = 20;
-pub(crate) const SCHEMA_SIZE: usize = 8;
-pub(crate) const TABLE_HEADER_LEN: usize = 28;
-pub(crate) const DB_BLOB_SIZE: usize = 92;
-pub(crate) const KEY_BLOB_LEN: usize = 24;
-pub(crate) const SSGP_HEADER_LEN: usize = 28;
-pub(crate) const ATOM_SIZE: usize = 4;
+use crate::crypto::IV_LEN;
+use crate::error::Reason;
+use crate::schema::TableSchema;
 
-/// Fixed offset from a Metadata table's base to its embedded `DBBlob`.
-pub(crate) const METADATA_OFFSET_ADJUSTMENT: usize = 0x38;
+pub(crate) const U32_LEN: usize = size_of::<u32>();
+const FILE_HEADER_LEN: usize = 20;
+const TABLE_DIRECTORY_HEADER_LEN: usize = 8;
+const TABLE_HEADER_LEN: usize = 28;
+/// Size, number, two unknown words, blob size, reserved.
+const RECORD_HEADER_WORDS: usize = 6;
+const DB_BLOB_LEN: usize = 92;
+const KEY_BLOB_HEADER_LEN: usize = 24;
+/// `ssgp` followed by a 16-byte label.
+pub(crate) const SSGP_LABEL_LEN: usize = 20;
+pub(crate) const SALT_LEN: usize = 20;
+pub(crate) const TIME_DATE_LEN: usize = 16;
 
-/// First four bytes of a valid keychain file.
-pub(crate) const KEYCHAIN_SIGNATURE: &[u8; 4] = b"kych";
+const KEYCHAIN_SIGNATURE: &[u8; 4] = b"kych";
+const SECURE_STORAGE_GROUP: &[u8; 4] = b"ssgp";
+const KEY_BLOB_MAGIC: u32 = 0xFADE_0711;
 
-/// Magic at the start of every SSGP-encrypted password blob.
-pub(crate) const SECURE_STORAGE_GROUP: &[u8; 4] = b"ssgp";
+/// Locates the database blob inside the Metadata table.
+pub(crate) const METADATA_DB_BLOB_OFFSET: usize = 0x38;
+/// Separates the end of a symmetric key blob from the SSGP label it is filed under.
+const WRAPPED_KEY_LABEL_GAP: usize = 8;
 
-/// Magic at the start of every key blob in a `SymmetricKey` or
-/// `PrivateKey` record.
-pub(crate) const KEY_BLOB_MAGIC: u32 = 0xFADE_0711;
+/// Identifies a table of the keychain database: a CSSM record type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct TableId(pub(crate) u32);
 
-/// Slice `buf[start..start+len]` or report a parse error tagged with `ctx`.
-///
-/// All multi-byte reads in this module funnel through this helper so the
-/// crate avoids `clippy::indexing_slicing` warnings without sprinkling
-/// `#[allow]` attributes.
-pub(crate) fn slice<'a>(
-    buf: &'a [u8],
-    start: usize,
-    len: usize,
-    ctx: &'static str,
-) -> Result<&'a [u8]> {
-    let end = start.checked_add(len).ok_or_else(|| {
-        Error::ParseFailed(format!("{ctx}: offset {start}+{len} overflows usize"))
-    })?;
-    buf.get(start..end).ok_or_else(|| {
-        Error::ParseFailed(format!(
-            "{ctx}: range {start}..{end} out of bounds (buf len {})",
-            buf.len()
-        ))
-    })
+impl TableId {
+    pub(crate) const SCHEMA_INFO: Self = Self(0x0000_0000);
+    const SCHEMA_INDEXES: Self = Self(0x0000_0001);
+    pub(crate) const SCHEMA_ATTRIBUTES: Self = Self(0x0000_0002);
+    const SCHEMA_PARSING_MODULE: Self = Self(0x0000_0003);
+    const PUBLIC_KEY: Self = Self(0x0000_000F);
+    pub(crate) const PRIVATE_KEY: Self = Self(0x0000_0010);
+    pub(crate) const SYMMETRIC_KEY: Self = Self(0x0000_0011);
+    pub(crate) const GENERIC_PASSWORD: Self = Self(0x8000_0000);
+    pub(crate) const INTERNET_PASSWORD: Self = Self(0x8000_0001);
+    const APPLE_SHARE_PASSWORD: Self = Self(0x8000_0002);
+    pub(crate) const X509_CERTIFICATE: Self = Self(0x8000_1000);
+    pub(crate) const METADATA: Self = Self(0x8000_8000);
 }
 
-/// Read a big-endian `u32` at `buf[off..off+4]`.
-pub(crate) fn read_u32(buf: &[u8], off: usize, ctx: &'static str) -> Result<u32> {
-    let bytes = slice(buf, off, ATOM_SIZE, ctx)?;
-    let arr: [u8; 4] = bytes
-        .try_into()
-        .map_err(|_| Error::ParseFailed(format!("{ctx}: failed to read 4 bytes at {off}")))?;
-    Ok(u32::from_be_bytes(arr))
-}
-
-/// Read a fixed-length byte array at `buf[off..off+N]`.
-pub(crate) fn read_array<const N: usize>(
-    buf: &[u8],
-    off: usize,
-    ctx: &'static str,
-) -> Result<[u8; N]> {
-    let bytes = slice(buf, off, N, ctx)?;
-    bytes
-        .try_into()
-        .map_err(|_| Error::ParseFailed(format!("{ctx}: failed to read {N} bytes at {off}")))
-}
-
-/// The 20-byte `applDBHeader` at the start of every keychain file.
-///
-/// `inner_size` mirrors the file's `headerSize` field (typically 16 — the
-/// self-reported header length before the schema atom). Field renamed from
-/// the Go `headerSize` to keep clippy happy about struct-name prefixes.
-#[derive(Debug, Clone)]
-pub(crate) struct Header {
-    pub(crate) signature: [u8; 4],
-    pub(crate) version: u32,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "parity with the file format; tests assert against it"
-        )
-    )]
-    pub(crate) inner_size: u32,
-    pub(crate) schema_off: u32,
-    #[expect(
-        dead_code,
-        reason = "unused by the read-only parser; preserved for fidelity"
-    )]
-    pub(crate) auth_off: u32,
-}
-
-pub(crate) fn parse_header(buf: &[u8]) -> Result<Header> {
-    if buf.len() < HEADER_SIZE {
-        return Err(Error::ParseFailed("file too small for header".into()));
-    }
-    Ok(Header {
-        signature: read_array(buf, 0, "header signature")?,
-        version: read_u32(buf, 4, "header version")?,
-        inner_size: read_u32(buf, 8, "header headerSize")?,
-        schema_off: read_u32(buf, 12, "header schemaOff")?,
-        auth_off: read_u32(buf, 16, "header authOff")?,
-    })
-}
-
-/// The table-count atom plus its per-table offsets that immediately follow
-/// the file header.
-#[derive(Debug, Clone)]
-pub(crate) struct SchemaIndex {
-    #[expect(
-        dead_code,
-        reason = "self-reported schema size; preserved for fidelity"
-    )]
-    pub(crate) schema_size: u32,
-    pub(crate) table_offsets: Vec<u32>,
-}
-
-pub(crate) fn parse_schema(buf: &[u8], offset: u32) -> Result<SchemaIndex> {
-    let start = offset as usize;
-    let schema_size = read_u32(buf, start, "schema size")?;
-    let table_count = read_u32(buf, start + ATOM_SIZE, "schema tableCount")?;
-    let count = table_count as usize;
-    let base = HEADER_SIZE + SCHEMA_SIZE;
-    let mut table_offsets = Vec::with_capacity(count);
-    for i in 0..count {
-        let pos = base + i * ATOM_SIZE;
-        table_offsets.push(read_u32(buf, pos, "schema table offset")?);
-    }
-    Ok(SchemaIndex {
-        schema_size,
-        table_offsets,
-    })
-}
-
-/// Parsed `tableInfo`: the 28-byte table header plus the list of record
-/// offsets relative to the table base.
-#[derive(Debug, Clone)]
-pub(crate) struct TableHeader {
-    pub(crate) table_id: u32,
-    #[expect(
-        dead_code,
-        reason = "self-reported count; record_offsets.len() is the live value"
-    )]
-    pub(crate) record_count: u32,
-    pub(crate) record_offsets: Vec<u32>,
-    /// Absolute offset of this table in the keychain buffer.
-    pub(crate) base_offset: usize,
-}
-
-pub(crate) fn parse_table(buf: &[u8], offset: usize) -> Result<TableHeader> {
-    // Anchor the bounds check on the full 28-byte header; record offsets
-    // are validated individually below so we don't reject a partially
-    // populated tail (matching Go's `break` behaviour).
-    let _header_bounds = slice(buf, offset, TABLE_HEADER_LEN, "table header")?;
-    let table_id = read_u32(buf, offset + 4, "table id")?;
-    let record_count = read_u32(buf, offset + 8, "table recordCount")?;
-
-    let rec_base = offset + TABLE_HEADER_LEN;
-    let count = record_count as usize;
-    let mut record_offsets = Vec::new();
-    for i in 0..count {
-        let pos = rec_base + i * ATOM_SIZE;
-        // Stop at the first out-of-bounds entry; trailing zero-padding is
-        // expected on some keychains.
-        let Ok(v) = read_u32(buf, pos, "table record offset") else {
-            break;
+/// The table's name, for log records and error messages.
+impl fmt::Display for TableId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match *self {
+            Self::SCHEMA_INFO => "SchemaInfo",
+            Self::SCHEMA_INDEXES => "SchemaIndexes",
+            Self::SCHEMA_ATTRIBUTES => "SchemaAttributes",
+            Self::SCHEMA_PARSING_MODULE => "SchemaParsingModule",
+            Self::PUBLIC_KEY => "PublicKey",
+            Self::PRIVATE_KEY => "PrivateKey",
+            Self::SYMMETRIC_KEY => "SymmetricKey",
+            Self::GENERIC_PASSWORD => "GenericPassword",
+            Self::INTERNET_PASSWORD => "InternetPassword",
+            Self::APPLE_SHARE_PASSWORD => "AppleSharePassword",
+            Self::X509_CERTIFICATE => "X509Certificate",
+            Self::METADATA => "Metadata",
+            Self(id) => return write!(f, "Unknown(0x{id:08X})"),
         };
-        if v != 0 && v % 4 == 0 {
-            record_offsets.push(v);
+        f.write_str(name)
+    }
+}
+
+/// `buf[offset..offset + len]`, or `None` when that range is not inside `buf`.
+pub(crate) fn span(buf: &[u8], offset: usize, len: usize) -> Option<&[u8]> {
+    buf.get(offset..offset.checked_add(len)?)
+}
+
+pub(crate) fn array<const N: usize>(buf: &[u8], offset: usize) -> Option<[u8; N]> {
+    buf.get(offset..)?.first_chunk().copied()
+}
+
+pub(crate) fn read_u32(buf: &[u8], offset: usize) -> Option<u32> {
+    array(buf, offset).map(u32::from_be_bytes)
+}
+
+fn words(buf: &[u8]) -> impl Iterator<Item = u32> {
+    buf.as_chunks().0.iter().copied().map(u32::from_be_bytes)
+}
+
+#[derive(Debug)]
+pub(crate) struct FileHeader {
+    signature: [u8; 4],
+    pub(crate) version: u32,
+    table_directory_offset: u32,
+}
+
+impl FileHeader {
+    pub(crate) fn parse(buf: &[u8]) -> Result<Self, Reason> {
+        span(buf, 0, FILE_HEADER_LEN)
+            .and_then(|header| {
+                Some(Self {
+                    signature: array(header, 0)?,
+                    version: read_u32(header, 4)?,
+                    table_directory_offset: read_u32(header, 12)?,
+                })
+            })
+            .ok_or_else(|| "file too small for the header".into())
+    }
+
+    pub(crate) fn is_keychain(&self) -> bool {
+        &self.signature == KEYCHAIN_SIGNATURE
+    }
+
+    /// The absolute offsets of the tables that the header's directory lists.
+    pub(crate) fn table_offsets(&self, buf: &[u8]) -> Result<Vec<usize>, Reason> {
+        let base = self.table_directory_offset as usize;
+        let count = base
+            .checked_add(U32_LEN)
+            .and_then(|at| read_u32(buf, at))
+            .ok_or("table directory exceeds the file")?;
+        let list = buf
+            .get(base + TABLE_DIRECTORY_HEADER_LEN..)
+            .unwrap_or_default();
+        let entries = list
+            .get(..(count as usize).saturating_mul(U32_LEN))
+            .ok_or_else(|| {
+                format!("table directory lists {count} tables, more than the file holds")
+            })?;
+        Ok(words(entries)
+            .filter(|&offset| offset != 0)
+            .filter_map(|offset| base.checked_add(offset as usize))
+            .collect())
+    }
+}
+
+/// One table of the keychain database.
+#[derive(Debug)]
+pub(crate) struct Table {
+    pub(crate) id: TableId,
+    /// Absolute offset of the table in the file.
+    pub(crate) offset: usize,
+    /// Relative to `offset`.
+    pub(crate) record_offsets: Vec<u32>,
+}
+
+impl Table {
+    pub(crate) fn parse(buf: &[u8], offset: usize) -> Result<Self, Reason> {
+        let (id, count) = span(buf, offset, TABLE_HEADER_LEN)
+            .and_then(|header| Some((read_u32(header, 4)?, read_u32(header, 8)?)))
+            .ok_or("table header exceeds the file")?;
+        let list = buf.get(offset + TABLE_HEADER_LEN..).unwrap_or_default();
+        let record_offsets = words(list)
+            .take(count as usize)
+            .filter(|&offset| offset != 0 && offset.is_multiple_of(4))
+            .collect();
+        Ok(Self {
+            id: TableId(id),
+            offset,
+            record_offsets,
+        })
+    }
+
+    /// Parses each record the table lists, through `schema`.
+    pub(crate) fn records<'a>(
+        &'a self,
+        buf: &'a [u8],
+        schema: &'a TableSchema,
+    ) -> impl ExactSizeIterator<Item = Result<Record<'a>, Reason>> {
+        self.record_offsets.iter().map(move |&offset| {
+            Record::parse(buf, self.offset.saturating_add(offset as usize), schema)
+        })
+    }
+}
+
+/// The header of the database blob in the Metadata table, which wraps the database key.
+#[derive(Debug)]
+pub(crate) struct DbBlob {
+    pub(crate) version: u32,
+    /// Offset of the wrapped database key from the start of the blob.
+    pub(crate) crypto_start: u32,
+    pub(crate) total_length: u32,
+    pub(crate) salt: [u8; SALT_LEN],
+    pub(crate) iv: [u8; IV_LEN],
+}
+
+impl DbBlob {
+    pub(crate) fn parse(buf: &[u8], offset: usize) -> Result<Self, Reason> {
+        span(buf, offset, DB_BLOB_LEN)
+            .and_then(|blob| {
+                Some(Self {
+                    version: read_u32(blob, 4)?,
+                    crypto_start: read_u32(blob, 8)?,
+                    total_length: read_u32(blob, 12)?,
+                    salt: array(blob, 44)?,
+                    iv: array(blob, 64)?,
+                })
+            })
+            .ok_or_else(|| "database blob exceeds the file".into())
+    }
+
+    /// The wrapped database key in `blob`, which starts with the database blob.
+    pub(crate) fn ciphertext<'a>(&self, blob: &'a [u8]) -> Result<&'a [u8], Reason> {
+        wrapped_key(blob, self.crypto_start, self.total_length)
+            .ok_or_else(|| "encrypted database key out of bounds".into())
+    }
+}
+
+/// The bytes from `crypto_start` to `total_length` of a blob that starts `blob`: where the
+/// database blob and every key blob keep their wrapped key.
+fn wrapped_key(blob: &[u8], crypto_start: u32, total_length: u32) -> Option<&[u8]> {
+    let len = total_length.checked_sub(crypto_start)?;
+    span(blob, crypto_start as usize, len as usize).filter(|key| !key.is_empty())
+}
+
+/// A Secure Storage Group Password: the encrypted password of a password record, filed under a
+/// label that names its record key.
+#[derive(Debug)]
+pub(crate) struct Ssgp<'a> {
+    /// `ssgp` and the 16-byte label: the key of the record keys.
+    pub(crate) label: &'a [u8; SSGP_LABEL_LEN],
+    pub(crate) iv: &'a [u8; IV_LEN],
+    pub(crate) ciphertext: &'a [u8],
+}
+
+impl<'a> Ssgp<'a> {
+    pub(crate) fn parse(buf: &'a [u8]) -> Result<Self, Reason> {
+        let (label, rest) = buf.split_first_chunk().ok_or("SSGP block too small")?;
+        let (iv, ciphertext) = rest.split_first_chunk().ok_or("SSGP block too small")?;
+        if !label.starts_with(SECURE_STORAGE_GROUP) {
+            let magic = label.get(..SECURE_STORAGE_GROUP.len()).unwrap_or_default();
+            return Err(format!("invalid SSGP magic {}", go_quote(magic)).into());
+        }
+        Ok(Self {
+            label,
+            iv,
+            ciphertext,
+        })
+    }
+}
+
+/// The header of the key blob in a symmetric or private key record, ahead of its wrapped key.
+#[derive(Debug)]
+pub(crate) struct KeyBlobHeader {
+    crypto_start: u32,
+    total_length: u32,
+    pub(crate) iv: [u8; IV_LEN],
+}
+
+impl KeyBlobHeader {
+    pub(crate) fn parse(buf: &[u8]) -> Result<Self, Reason> {
+        let (magic, header) = span(buf, 0, KEY_BLOB_HEADER_LEN)
+            .and_then(|blob| {
+                let header = Self {
+                    crypto_start: read_u32(blob, 8)?,
+                    total_length: read_u32(blob, 12)?,
+                    iv: array(blob, 16)?,
+                };
+                Some((read_u32(blob, 0)?, header))
+            })
+            .ok_or("key blob too small")?;
+        if magic != KEY_BLOB_MAGIC {
+            return Err(format!("unexpected key blob magic 0x{magic:08X}").into());
+        }
+        Ok(header)
+    }
+
+    /// The wrapped key in `blob`, which starts with this header.
+    pub(crate) fn ciphertext<'a>(&self, blob: &'a [u8]) -> Result<&'a [u8], Reason> {
+        wrapped_key(blob, self.crypto_start, self.total_length)
+            .ok_or_else(|| "wrapped key out of bounds".into())
+    }
+
+    /// The SSGP label that a symmetric key in `buf` is filed under.
+    pub(crate) fn ssgp_label<'a>(&self, buf: &'a [u8]) -> Option<&'a [u8; SSGP_LABEL_LEN]> {
+        let at = (self.total_length as usize).checked_add(WRAPPED_KEY_LABEL_GAP)?;
+        buf.get(at..)?
+            .first_chunk()
+            .filter(|label: &&[u8; SSGP_LABEL_LEN]| label.starts_with(SECURE_STORAGE_GROUP))
+    }
+}
+
+/// One row of a table, read through the table's schema.
+#[derive(Debug)]
+pub(crate) struct Record<'a> {
+    /// The whole record.
+    pub(crate) buf: &'a [u8],
+    /// The blob area after the header; empty when absent or truncated.
+    pub(crate) blob: &'a [u8],
+    /// Everything after the header: the blob and the attribute data.
+    pub(crate) payload: &'a [u8],
+    /// 1-based offsets of the attribute values, in schema order; 0 for an attribute the record
+    /// does not have.
+    pub(crate) attr_offsets: Vec<u32>,
+    pub(crate) schema: &'a TableSchema,
+}
+
+impl<'a> Record<'a> {
+    pub(crate) fn parse(
+        buf: &'a [u8],
+        offset: usize,
+        schema: &'a TableSchema,
+    ) -> Result<Self, Reason> {
+        let size = read_u32(buf, offset).ok_or("record offset exceeds the file")?;
+        let record = span(buf, offset, size as usize)
+            .filter(|_| size != 0)
+            .ok_or("invalid record size")?;
+        let header_len = (RECORD_HEADER_WORDS + schema.attrs.len()) * U32_LEN;
+        let (header, payload) = record.split_at_checked(header_len).ok_or_else(|| {
+            format!(
+                "record too small for its header: need {header_len} bytes, have {}",
+                record.len()
+            )
+        })?;
+        let blob_size = read_u32(header, 16).unwrap_or_default();
+        Ok(Self {
+            buf: record,
+            blob: payload.get(..blob_size as usize).unwrap_or_default(),
+            payload,
+            attr_offsets: words(header).skip(RECORD_HEADER_WORDS).collect(),
+            schema,
+        })
+    }
+}
+
+/// Quotes bytes the way Go's `%q` does, so messages match the reference.
+fn go_quote(bytes: &[u8]) -> String {
+    let mut quoted = String::from('"');
+    for &byte in bytes {
+        match byte {
+            b'"' => quoted.push_str("\\\""),
+            b'\\' => quoted.push_str("\\\\"),
+            0x07 => quoted.push_str("\\a"),
+            0x08 => quoted.push_str("\\b"),
+            0x0C => quoted.push_str("\\f"),
+            b'\n' => quoted.push_str("\\n"),
+            b'\r' => quoted.push_str("\\r"),
+            b'\t' => quoted.push_str("\\t"),
+            0x0B => quoted.push_str("\\v"),
+            0x20..=0x7E => quoted.push(char::from(byte)),
+            _ => {
+                let _ = write!(quoted, "\\x{byte:02x}");
+            }
         }
     }
-    Ok(TableHeader {
-        table_id,
-        record_count,
-        record_offsets,
-        base_offset: offset,
-    })
-}
-
-/// 92-byte database encryption blob located at
-/// `metadata_table.base_offset + METADATA_OFFSET_ADJUSTMENT`.
-#[derive(Debug, Clone)]
-pub(crate) struct DbBlob {
-    pub(crate) magic: u32,
-    pub(crate) blob_version: u32,
-    pub(crate) start_crypto_blob: u32,
-    pub(crate) total_length: u32,
-    /// 20-byte PBKDF2 salt.
-    pub(crate) salt: [u8; 20],
-    /// 8-byte 3DES-CBC IV for the wrapped DB key.
-    pub(crate) iv: [u8; 8],
-}
-
-pub(crate) fn parse_db_blob(buf: &[u8]) -> Result<DbBlob> {
-    if buf.len() < DB_BLOB_SIZE {
-        return Err(Error::ParseFailed("db blob buffer too small".into()));
-    }
-    Ok(DbBlob {
-        magic: read_u32(buf, 0, "dbBlob magic")?,
-        blob_version: read_u32(buf, 4, "dbBlob blobVersion")?,
-        start_crypto_blob: read_u32(buf, 8, "dbBlob startCryptoBlob")?,
-        total_length: read_u32(buf, 12, "dbBlob totalLength")?,
-        salt: read_array(buf, 44, "dbBlob salt")?,
-        iv: read_array(buf, 64, "dbBlob iv")?,
-    })
-}
-
-/// Secure Storage Group (SSGP) header that prefixes every encrypted
-/// password blob in a `GenericPassword` or `InternetPassword` record.
-#[derive(Debug, Clone)]
-pub(crate) struct Ssgp<'a> {
-    pub(crate) magic: [u8; 4],
-    pub(crate) label: [u8; 16],
-    pub(crate) iv: [u8; 8],
-    pub(crate) encrypted_password: &'a [u8],
-}
-
-pub(crate) fn parse_ssgp(buf: &[u8]) -> Result<Ssgp<'_>> {
-    if buf.len() < SSGP_HEADER_LEN {
-        return Err(Error::ParseFailed("ssgp buffer too small".into()));
-    }
-    Ok(Ssgp {
-        magic: read_array(buf, 0, "ssgp magic")?,
-        label: read_array(buf, 4, "ssgp label")?,
-        iv: read_array(buf, 20, "ssgp iv")?,
-        encrypted_password: slice(
-            buf,
-            SSGP_HEADER_LEN,
-            buf.len() - SSGP_HEADER_LEN,
-            "ssgp body",
-        )?,
-    })
-}
-
-/// 24-byte header at the start of every `SymmetricKey` / `PrivateKey`
-/// record payload.
-#[derive(Debug, Clone)]
-pub(crate) struct KeyBlob {
-    pub(crate) magic: u32,
-    pub(crate) start_crypto_blob: u32,
-    pub(crate) total_length: u32,
-    pub(crate) iv: [u8; 8],
-}
-
-pub(crate) fn parse_key_blob(buf: &[u8]) -> Result<KeyBlob> {
-    if buf.len() < KEY_BLOB_LEN {
-        return Err(Error::ParseFailed("key blob buffer too small".into()));
-    }
-    Ok(KeyBlob {
-        magic: read_u32(buf, 0, "keyBlob magic")?,
-        start_crypto_blob: read_u32(buf, 8, "keyBlob startCryptoBlob")?,
-        total_length: read_u32(buf, 12, "keyBlob totalLength")?,
-        iv: read_array(buf, 16, "keyBlob iv")?,
-    })
+    quoted.push('"');
+    quoted
 }
 
 #[cfg(test)]
 mod tests {
     #![expect(
         clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::panic,
         clippy::indexing_slicing,
-        reason = "test code uses direct unwrap, expect, panic, and index assertions"
+        reason = "tests assert on known fixtures"
     )]
 
     use super::*;
@@ -277,136 +358,148 @@ mod tests {
     const FIXTURE: &[u8] = include_bytes!("../tests/data/test.keychain-db");
 
     #[test]
-    fn parse_header_valid() {
-        let hdr = parse_header(FIXTURE).unwrap();
-        assert_eq!(&hdr.signature, KEYCHAIN_SIGNATURE);
-        assert_eq!(hdr.version, 0x0001_0000);
-        assert_eq!(hdr.inner_size, 16);
-        assert_eq!(hdr.schema_off, 20);
+    fn span_checks_bounds() {
+        let buf = b"0123456789";
+        assert_eq!(span(buf, 2, 3), Some(&b"234"[..]));
+        assert_eq!(span(buf, 7, 3), Some(&b"789"[..]));
+        assert_eq!(span(buf, 10, 0), Some(&b""[..]));
+        assert_eq!(span(buf, 8, 3), None);
+        assert_eq!(span(buf, 2, usize::MAX), None);
+        assert_eq!(span(buf, usize::MAX, 1), None);
     }
 
     #[test]
-    fn parse_header_too_small() {
-        let err = parse_header(&[1, 2, 3]).unwrap_err();
-        assert!(matches!(err, Error::ParseFailed(_)));
+    fn table_id_names_itself() {
+        assert_eq!(TableId::GENERIC_PASSWORD.to_string(), "GenericPassword");
+        assert_eq!(TableId(0x1234).to_string(), "Unknown(0x00001234)");
     }
 
     #[test]
-    fn parse_schema_reports_twelve_tables() {
-        let hdr = parse_header(FIXTURE).unwrap();
-        let idx = parse_schema(FIXTURE, hdr.schema_off).unwrap();
-        assert_eq!(idx.table_offsets.len(), 12);
+    fn file_header() {
+        let header = FileHeader::parse(FIXTURE).unwrap();
+        assert!(header.is_keychain());
+        assert_eq!(header.version, 0x0001_0000);
+        assert_eq!(header.table_directory_offset, 20);
+
+        assert!(FileHeader::parse(&[1, 2, 3]).is_err());
+        assert!(FileHeader::parse(&FIXTURE[..FILE_HEADER_LEN - 1]).is_err());
     }
 
     #[test]
-    fn parse_table_first_nonzero_succeeds() {
-        let hdr = parse_header(FIXTURE).unwrap();
-        let idx = parse_schema(FIXTURE, hdr.schema_off).unwrap();
-        let mut parsed = None;
-        for off in &idx.table_offsets {
-            if *off == 0 {
-                continue;
-            }
-            let abs = HEADER_SIZE + *off as usize;
-            if let Ok(t) = parse_table(FIXTURE, abs) {
-                parsed = Some(t);
-                break;
-            }
+    fn table_directory() {
+        let mut header = FileHeader::parse(FIXTURE).unwrap();
+        let offsets = header.table_offsets(FIXTURE).unwrap();
+        assert_eq!(offsets.len(), 12);
+        for offset in offsets {
+            assert_eq!(Table::parse(FIXTURE, offset).unwrap().offset, offset);
         }
-        let t = parsed.expect("no parseable table in fixture");
-        assert!(t.base_offset > 0);
+
+        let mut buf = FIXTURE.to_vec();
+        buf[FILE_HEADER_LEN + U32_LEN..FILE_HEADER_LEN + 2 * U32_LEN]
+            .copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(header.table_offsets(&buf).is_err());
+        header.table_directory_offset = u32::MAX;
+        assert!(header.table_offsets(&buf).is_err());
     }
 
     #[test]
-    fn parse_db_blob_layout_matches_fixture() {
-        // Locate the Metadata table by full parse, then verify the DBBlob.
-        let hdr = parse_header(FIXTURE).unwrap();
-        let idx = parse_schema(FIXTURE, hdr.schema_off).unwrap();
-        let mut meta_base = None;
-        for off in &idx.table_offsets {
-            if *off == 0 {
-                continue;
-            }
-            let abs = HEADER_SIZE + *off as usize;
-            if let Ok(t) = parse_table(FIXTURE, abs)
-                && t.table_id == crate::tables::TABLE_METADATA
-            {
-                meta_base = Some(t.base_offset);
-                break;
-            }
-        }
-        let base = meta_base.expect("metadata table missing");
-        let start = base + METADATA_OFFSET_ADJUSTMENT;
-        let blob = parse_db_blob(&FIXTURE[start..start + DB_BLOB_SIZE]).unwrap();
-        assert_eq!(blob.salt.len(), 20);
-        assert_eq!(blob.iv.len(), 8);
-        assert_eq!(blob.start_crypto_blob, 120);
+    fn table_caps_record_count() {
+        let mut buf = vec![0_u8; TABLE_HEADER_LEN + 2 * U32_LEN];
+        buf[4..8].copy_from_slice(&TableId::GENERIC_PASSWORD.0.to_be_bytes());
+        buf[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+        buf[TABLE_HEADER_LEN..TABLE_HEADER_LEN + 4].copy_from_slice(&8_u32.to_be_bytes());
+        buf[TABLE_HEADER_LEN + 4..].copy_from_slice(&3_u32.to_be_bytes());
+
+        let table = Table::parse(&buf, 0).unwrap();
+        assert_eq!(table.id, TableId::GENERIC_PASSWORD);
+        assert_eq!(table.record_offsets, [8]);
+        assert!(Table::parse(&buf, buf.len()).is_err());
+    }
+
+    #[test]
+    fn db_blob() {
+        let metadata = FileHeader::parse(FIXTURE)
+            .unwrap()
+            .table_offsets(FIXTURE)
+            .unwrap()
+            .into_iter()
+            .map(|offset| Table::parse(FIXTURE, offset).unwrap())
+            .find(|table| table.id == TableId::METADATA)
+            .unwrap();
+        let blob = DbBlob::parse(FIXTURE, metadata.offset + METADATA_DB_BLOB_OFFSET).unwrap();
+        assert_eq!(blob.version, 0x0000_0100);
+        assert_eq!(blob.crypto_start, 120);
         assert_eq!(blob.total_length, 168);
         assert_eq!(
             hex::encode(blob.salt),
             "fc143c45cce245f3e54fbb39141a894e2870dd85"
         );
+
+        assert!(DbBlob::parse(FIXTURE, FIXTURE.len() - DB_BLOB_LEN + 1).is_err());
     }
 
     #[test]
-    fn parse_db_blob_too_small() {
-        let err = parse_db_blob(&[0_u8; 10]).unwrap_err();
-        assert!(matches!(err, Error::ParseFailed(_)));
+    fn ssgp() {
+        let buf = b"ssgp0123456789abcdefivivivivencrypted";
+        let block = Ssgp::parse(buf).unwrap();
+        assert_eq!(block.label, b"ssgp0123456789abcdef");
+        assert_eq!(block.iv, b"iviviviv");
+        assert_eq!(block.ciphertext, b"encrypted");
+
+        assert!(Ssgp::parse(&buf[..27]).is_err());
+        assert_eq!(
+            Ssgp::parse(b"\0\0\x01p0123456789abcdefiviviviv").unwrap_err(),
+            Reason::from(r#"invalid SSGP magic "\x00\x00\x01p""#)
+        );
     }
 
     #[test]
-    fn parse_ssgp_round_trip() {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"ssgp");
-        buf.extend_from_slice(b"0123456789abcdef");
-        buf.extend_from_slice(b"iviviviv");
-        buf.extend_from_slice(b"encrypted");
+    fn key_blob_header() {
+        let mut buf = vec![0_u8; KEY_BLOB_HEADER_LEN + 8];
+        buf[0..4].copy_from_slice(&KEY_BLOB_MAGIC.to_be_bytes());
+        buf[8..12].copy_from_slice(&24_u32.to_be_bytes());
+        buf[12..16].copy_from_slice(&32_u32.to_be_bytes());
+        buf[16..24].copy_from_slice(b"iviviviv");
+        buf[24..].copy_from_slice(b"wrapped!");
 
-        let block = parse_ssgp(&buf).unwrap();
-        assert_eq!(&block.magic, b"ssgp");
-        assert_eq!(&block.label, b"0123456789abcdef");
-        assert_eq!(&block.iv, b"iviviviv");
-        assert_eq!(block.encrypted_password, b"encrypted");
+        let mut header = KeyBlobHeader::parse(&buf).unwrap();
+        assert_eq!(&header.iv, b"iviviviv");
+        assert_eq!(header.ciphertext(&buf).unwrap(), b"wrapped!");
+
+        header.total_length = 33;
+        assert!(header.ciphertext(&buf).is_err());
+        header.total_length = header.crypto_start;
+        assert!(header.ciphertext(&buf).is_err());
+
+        assert!(KeyBlobHeader::parse(&buf[..KEY_BLOB_HEADER_LEN - 1]).is_err());
+        buf[0] = 0;
+        assert!(KeyBlobHeader::parse(&buf).is_err());
     }
 
     #[test]
-    fn parse_ssgp_too_small() {
-        let err = parse_ssgp(&[0_u8; 10]).unwrap_err();
-        assert!(matches!(err, Error::ParseFailed(_)));
-    }
+    fn record_rejects_bad_sizes() {
+        let schema = TableSchema::new(vec![crate::schema::AttrDef::new(
+            "a",
+            crate::schema::Format::UInt32,
+        )]);
+        let mut buf = vec![0_u8; 64];
+        assert!(Record::parse(&buf, 0, &schema).is_err(), "zero size");
 
-    #[test]
-    fn parse_key_blob_round_trip() {
-        let mut buf = vec![0_u8; KEY_BLOB_LEN];
-        buf[0] = 0xFA;
-        buf[1] = 0xDE;
-        buf[2] = 0x07;
-        buf[3] = 0x11;
-        buf[11] = 0x10; // startCryptoBlob = 0x10
-        buf[15] = 0x20; // totalLength    = 0x20
+        buf[..4].copy_from_slice(&65_u32.to_be_bytes());
+        assert!(
+            Record::parse(&buf, 0, &schema).is_err(),
+            "size past the end"
+        );
 
-        let blob = parse_key_blob(&buf).unwrap();
-        assert_eq!(blob.magic, KEY_BLOB_MAGIC);
-        assert_eq!(blob.start_crypto_blob, 0x10);
-        assert_eq!(blob.total_length, 0x20);
-        assert_eq!(blob.iv.len(), 8);
-    }
+        buf[..4].copy_from_slice(&8_u32.to_be_bytes());
+        assert!(
+            Record::parse(&buf, 0, &schema).is_err(),
+            "size smaller than the header"
+        );
 
-    #[test]
-    fn parse_key_blob_too_small() {
-        let err = parse_key_blob(&[0_u8; 10]).unwrap_err();
-        assert!(matches!(err, Error::ParseFailed(_)));
-    }
-
-    #[test]
-    fn slice_reports_out_of_bounds() {
-        let buf = [0_u8; 4];
-        let err = slice(&buf, 2, 8, "test").unwrap_err();
-        match err {
-            Error::ParseFailed(msg) => {
-                assert!(msg.contains("out of bounds"), "unexpected: {msg}");
-            }
-            other => panic!("expected ParseFailed, got {other:?}"),
-        }
+        assert!(
+            Record::parse(&buf, buf.len(), &schema).is_err(),
+            "offset past the end"
+        );
     }
 }

@@ -12,6 +12,8 @@
 !*.lock
 # Test fixtures (binary). Checked in under crates/*/tests/data/.
 !*.keychain-db
+# Golden output of the Go CLI. Only here: a dump elsewhere holds real secrets.
+!/crates/keychainbreaker-cli/tests/data/*.json
 
 # --- Root files without a recognized extension (root-only via leading `/`)
 !/.editorconfig
