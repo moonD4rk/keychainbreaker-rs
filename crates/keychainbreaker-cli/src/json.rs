@@ -14,11 +14,11 @@ pub(crate) fn to_vec_pretty<T: Serialize + ?Sized>(value: &T) -> serde_json::Res
     Ok(out)
 }
 
-/// Escapes what Go escapes beyond JSON's minimum: `<`, `>` and `&` for HTML, U+2028 and U+2029
-/// for JavaScript, and U+FFFD, which stands for a byte that is not UTF-8.
+/// Escapes what Go escapes beyond JSON's minimum: `<`, `>` and `&` for HTML, and U+2028 and
+/// U+2029 for JavaScript.
 struct GoFormatter(PrettyFormatter<'static>);
 
-const GO_ESCAPED: [char; 6] = ['<', '>', '&', '\u{2028}', '\u{2029}', '\u{FFFD}'];
+const GO_ESCAPED: [char; 5] = ['<', '>', '&', '\u{2028}', '\u{2029}'];
 
 impl Formatter for GoFormatter {
     fn begin_array<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
@@ -102,8 +102,8 @@ mod tests {
         )]);
         assert_eq!(
             String::from_utf8(to_vec_pretty(&value).unwrap()).unwrap(),
-            "{\n  \"k\": \"\\u003ca href=\\\"x\\\"\\u003e\\u0026\\u003c/a\\u003e\\u2028\\u2029\\\
-             ufffd\\b\\f\\n\\u0001\x7Fé\"\n}"
+            "{\n  \"k\": \"\\u003ca href=\\\"x\\\"\\u003e\\u0026\\u003c/a\\u003e\\u2028\\u2029\
+             \u{FFFD}\\b\\f\\n\\u0001\x7Fé\"\n}"
         );
     }
 

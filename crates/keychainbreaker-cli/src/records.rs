@@ -287,7 +287,7 @@ mod tests {
             r#"{
   "service": "moond4rk.com",
   "account": "admin",
-  "password": "\ufffda",
+  "password": "�a",
   "hex_password": "ff61",
   "base64_password": "/2E=",
   "created_at": "2026-03-27T15:51:00Z"
