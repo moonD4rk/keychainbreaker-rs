@@ -46,7 +46,7 @@ tempfile = "3"
 
 # Dev / test
 assert_cmd = "2"
-rsa = "0.9"
+rsa = "0.10"
 x509-parser = "0.18"
 
 # Lints applied to every member crate (opt-in via `[lints] workspace = true`).
