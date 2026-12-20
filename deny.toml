@@ -14,9 +14,6 @@ targets = [
 version = 2
 # Fail on any unresolved RustSec advisory.
 yanked = "deny"
-ignore = [
-  "RUSTSEC-2023-0071",
-] # rsa Marvin Attack: dev-dep only, no timing exposure
 
 [licenses]
 version = 2

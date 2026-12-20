@@ -1,7 +1,6 @@
 use keychainbreaker::{
     CertificateEncoding, CertificateType, GenericPassword, InternetPassword, KeyClass, KeyType,
 };
-use rsa::RsaPrivateKey;
 use rsa::pkcs8::DecodePrivateKey;
 use rsa::traits::PublicKeyParts;
 use x509_parser::prelude::{FromDer, X509Certificate};
@@ -109,8 +108,8 @@ fn private_keys() {
     assert_eq!(key.key_type, Some(KeyType::RSA));
     assert_eq!(key.key_size, Some(2048));
 
-    let parsed = RsaPrivateKey::from_pkcs8_der(key.data.as_deref().unwrap()).unwrap();
-    assert_eq!(parsed.n().bits(), 2048);
+    let parsed = rsa::PrivateKey::from_pkcs8_der(key.data.as_deref().unwrap()).unwrap();
+    assert_eq!(parsed.n().bit_width(), 2048);
     parsed.validate().unwrap();
 }
 
